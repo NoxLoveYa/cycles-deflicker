@@ -107,7 +107,8 @@ its frame (another camera or view layer, frames far off) is refused; one that is
 - Compare the results with your renders wherever something moves.
 - It is not a denoiser for bad frames: it works with what the neighbouring frames agree on.
 - It is not for finished video: it needs the depth pass and the cameras.
-- Quick changes of light may soften a little.
+- Quick changes of light may soften a little. Around a sudden light a thin line can still show at a moving edge, more
+  without `--passes`.
 - With several view layers only the first one with a Depth pass is used.
 - The compositor's result is ignored: the view layer itself is filtered, without what the compositor does.
 - Light above about 50 to 100 passes unfiltered. Negative values become 0.
@@ -118,7 +119,7 @@ its frame (another camera or view layer, frames far off) is refused; one that is
 
 1. Each frame is looked at with up to four frames on each side, moved to its camera by their depth and camera; where
    something moves on its own, by the Vector pass, step by step.
-2. A frame that shows something else around a point counts little or not at all there.
+2. A frame that shows something else around a point, or is lit clearly unlike it, counts little or not at all there.
 3. The soft part of the picture follows a smooth curve over time, so changing light neither lags nor flattens.
 4. The fine part (edges, texture, grain) is a mean of the frames that agree, so a dot in one frame does not count.
 5. All of it is done in compute shaders.

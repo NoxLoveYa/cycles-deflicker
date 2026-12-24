@@ -314,19 +314,37 @@ void main() {
     g[k] *= exp(-v * v * v * v);
   }
   g[REACH] = 1.0;
-  // the frames before and after show the same, but neither shows what this one does: this one is wrong, not the scene
-  float wrong = 0.0;
+  // the frames before and after show the same, but neither shows what this one does: this one is wrong, not the scene.
+  // Not where the light changes suddenly, about twice as bright or more. Judged here and 16 px to each side: either one
+  // of those two is unlike the other somewhere there (where an edge has moved, one pixel can be dark in both though the
+  // light came on all around it), or this frame is unlike both everywhere there (a flash; a dot is too small for that)
+  float wrong = 0.0, sudden = 0.0;
   if ((present & (5 << (REACH - 1))) == (5 << (REACH - 1))) {
     float v = texelFetch(moving, ivec3(p, REACH), 0).r / move_s;
-    wrong = exp(-v * v * v * v) * (1.0 - max(g[REACH - 1], g[REACH + 1])) * seen[REACH - 1] * seen[REACH + 1];
+    const ivec2 APART[5] = ivec2[5](ivec2(0), ivec2(16, 0), ivec2(-16, 0), ivec2(0, 16), ivec2(0, -16));
+    float u = 0.0, everywhere = BIG;
+    for (int i = 0; i < 5; i++) {
+      ivec2 q = clamp(p + APART[i], ivec2(0), size - 1);
+      vec3 before = texelFetch(low, ivec3(q, REACH - 1), 0).rgb, after = texelFetch(low, ivec3(q, REACH + 1), 0).rgb;
+      vec3 own = texelFetch(low, ivec3(q, REACH), 0).rgb;
+      float dim = min(top(before), top(after)) + 0.002;
+      u = max(u, top(abs(after - before)) / dim);
+      everywhere = min(everywhere, min(top(abs(own - before)), top(abs(own - after))) / dim);
+    }
+    u = max(u, everywhere);
+    sudden = 1.0 - exp(-u * u * u * u);
+    wrong = exp(-v * v * v * v) * (1.0 - sudden) * (1.0 - max(g[REACH - 1], g[REACH + 1]))
+            * seen[REACH - 1] * seen[REACH + 1];
     if (wrong > 0.0) {
       for (int k = 0; k < N; k++) g[k] = mix(g[k], seen[k], wrong);
       g[REACH] = 1.0 - wrong;
     }
   }
 
-  // frames lit unlike this one count less: where light changes fast, the window closes by itself
-  float like_s = max(pc.x + pc.y * b, 1e-6), lim_s = max(pc.z + pc.w * b, 1e-6);
+  // frames lit unlike this one count less: where light changes fast, the window closes by itself. In a sudden change
+  // the floors for grain shrink with the picture: in the dark a little light of another frame is a lot to the eye
+  float like_s = max(mix(pc.x + pc.y * b, min(pc.x, 0.5 * b) + 0.4 * pc.y * b, sudden), 1e-6);
+  float lim_s = max(mix(pc.z, min(pc.z, 0.5 * b), sudden) + pc.w * b, 1e-6);
   for (int k = 0; k < N; k++) {
     if (k == REACH || g[k] == 0.0) continue;
     float v = top(abs(m[k] - m[REACH])) / like_s;

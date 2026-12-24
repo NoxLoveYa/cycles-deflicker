@@ -325,6 +325,45 @@ def moving_with_vectors(root):
     assert np.abs(without - want)[mask].mean() > 2 * off[mask].mean(), "the vectors make no difference"
 
 
+def lit_scene(light, glow=.03, step=3):
+    """A nearly dark picture with a dim edge and a moving thing; from the first frame with light on, a bright area
+    with a soft glow around it, which then moves down without vectors. light: its brightness in each of 9 frames.
+    -> (frames, clean)."""
+    noise = np.random.default_rng(14)
+    frames, wants = [], []
+    for n, lit in enumerate(light):
+        want = np.full((H, W), .004, np.float32)
+        want[:, 70:] = .012
+        if lit:
+            top = 30 + step * max(n - 4, 0)
+            want += glow * lit
+            want[top:top + 30, 50:110] = lit
+        mask = np.zeros((H, W), bool)
+        mask[60:80, 10 + 4 * n:30 + 4 * n] = True
+        want[mask] = .03 + .03 * lit
+        move = (np.where(mask, np.float32(4), np.float32(0)), np.zeros((H, W), np.float32))
+        picture = want + noise.normal(0, 1, (H, W)) * (.0004 + .01 * want)
+        frames.append(dict(picture=picture.astype(np.float32), depth=np.where(mask, 2.0, 3.0), move=move))
+        wants.append(want)
+    return frames, wants
+
+
+def sudden_light(root):
+    """A light that comes on from one frame to the next leaves nothing of itself in the frame before, the first lit
+    frame is not made of the frames around it (also not at an edge that has moved on in the next one), and a flash of
+    one frame stays."""
+    frames, wants = lit_scene((0, 0, 0, 0, .5, .6, .7, .7, .7))
+    for n, most in ((3, .006), (4, .07)):
+        off = np.abs(filtered(root, "sudden%d" % n, frames, n) - wants[n]).max()
+        assert off < most, "frame %d has the light of the frames around it: %.4f" % (n, off)
+    frames, wants = lit_scene((0, 0, 0, 0, .6, .6, .6, .6, .6), glow=0, step=6)
+    off = np.abs(filtered(root, "sudden_edge", frames) - wants[4])[31:35, 54:106].max()     # dark again in the next one
+    assert off < .3, "a moved edge was taken for a wrong frame: %.4f" % off
+    frames, wants = lit_scene((0, 0, 0, 0, .6, 0, 0, 0, 0))
+    off = np.abs(filtered(root, "sudden_flash", frames) - wants[4]).max()
+    assert off < .15, "a flash of one frame was taken out: %.4f" % off
+
+
 def specks(root):
     """A small speck that moves survives with vectors; a dot in one frame only still goes."""
     noise = np.random.default_rng(3)
@@ -1108,7 +1147,8 @@ def main():
     root = tempfile.mkdtemp(prefix="deflicker_test_")
     try:
         for check in (picture_quality, existing_results, refusals, same_folder_other_way, numbering, alpha_and_black,
-                      bright_light, moving_object, moving_camera, moving_with_vectors, specks, lost_trail, other_things,
+                      bright_light, sudden_light, moving_object, moving_camera, moving_with_vectors, specks, lost_trail,
+                      other_things,
                       trail_end, inexact_vectors, still_edge, lens_shift, pauses, motion_blur, camera_cut, two_cameras,
                       vector_reports, passes_folder, passes_elsewhere, passes_needed, own_light, follow, follow_passes,
                       damaged_frame, camera_files, impossible_settings, unsupported_frames, other_layers, writing_fails,
