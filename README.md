@@ -63,7 +63,9 @@ there. Start `--follow` with an empty render folder, so that frames of an earlie
 give `--first` if the frames arrive out of order.
 
 **Without the .blend** (render queues, other machines), put a camera file beside every frame, `NNNN.json` for `NNNN.exr`:
-`{"place": 4×4 camera-to-world matrix without scale, "lens": 4×4 projection matrix}`, both as lists of rows.
+`{"place": 4×4 camera-to-world matrix without scale, "lens": 4×4 projection matrix}`, both as lists of rows. If the film
+cuts between cameras and you use the Vector pass, add `"camera"`, the camera's name: without it a cut is taken for a
+movement, and the frames beside it can get worse.
 
 ## Things that move on their own
 
@@ -76,11 +78,14 @@ them before rendering:
 
 Without them the result is as before. If the frames are already rendered, take the passes from a second, cheap render:
 
-1. Same .blend and view layer: turn the two passes on, motion blur off, denoising off, 4 samples.
+1. Same .blend and view layer: turn the two passes on, keep Depth and Multi-Layer EXR, motion blur off, denoising off,
+   4 samples.
 2. Render the animation into another folder, `passes`, with the same file names.
-3. `blender -b film.blend --python deflicker.py -- render smooth --passes passes`
+3. `blender -b film.blend --python deflicker.py -- render smooth --passes passes`. If `smooth` already holds results
+   from an earlier run, add `--overwrite`: otherwise they are left alone.
 
-One sample also works, but does less well on thin things.
+One sample also works, but does less well on thin things. A passes file whose depth clearly shows something else than
+its frame (another camera or view layer, frames far off) is refused; one that is only a frame or so off can get through.
 
 ## What it does badly
 
@@ -96,6 +101,8 @@ One sample also works, but does less well on thin things.
   or two wide, in one frame only, is still removed.
 - The Vector pass describes surfaces only. Reflections, things seen through glass, and shadows or light moving over
   still things are not followed.
+- Things whose number of points changes from frame to frame (fluids, growing meshes) get no vectors from Blender and
+  are not followed.
 - What the Emission pass keeps as rendered also keeps any grain it has, an out-of-focus lamp for one.
 - Compare the results with your renders wherever something moves.
 - It is not a denoiser for bad frames: it works with what the neighbouring frames agree on.
@@ -136,9 +143,11 @@ render, in levels of 255.
 | thin swinging rod | 4.8 | 26.6 | 4.7 |
 | falling particles | 9.2 | 26.0 | 8.7 |
 | scrolling screen | 0.7 | 8.0 | 0.7 |
+| edge of the screen | 2.2 | 6.2 | 2.6 |
+| beside moving things | 1.16 | 1.33 | 1.25 |
 | still parts | 1.0 | 0.9 | 0.9 |
 
-At 2560×1440 the two passes made no difference to the time that could be told apart from other load on the machine.
+The time the two passes add has not been measured cleanly: other programs were using the card.
 
 ## Tests
 
