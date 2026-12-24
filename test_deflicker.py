@@ -302,11 +302,11 @@ def mover(n, noise, size=(40, 30), at=(30, 8), speed=(12, 0)):
     return (want + noise.normal(0, .006, (H, W))).astype(np.float32), want, np.where(mask, 2.0, 3.0), move, mask
 
 
-def filtered(root, name, frames, n=4):
-    """Frames (keywords of save, picture included) through the filter; frame n of the result."""
+def filtered(root, name, frames, n=4, step=1):
+    """Frames (keywords of save, picture included) through the filter, or every step-th of them; frame n of the result."""
     src, out = os.path.join(root, name), os.path.join(root, name + "_out")
-    for i, frame in enumerate(frames):
-        make(src, i, **frame)
+    for i in range(0, len(frames), step):
+        make(src, i, **frames[i])
     assert run(src, out, "--first", n, "--last", n)[0] == 0
     return result(out, n)[..., 0]
 
@@ -351,11 +351,14 @@ def lit_scene(light, glow=.03, step=3):
 def sudden_light(root):
     """A light that comes on from one frame to the next leaves nothing of itself in the frame before, the first lit
     frame is not made of the frames around it (also not at an edge that has moved on in the next one), and a flash of
-    one frame stays."""
+    one frame stays. With every second frame missing the first lit frame is not made of the dark one before it either."""
     frames, wants = lit_scene((0, 0, 0, 0, .5, .6, .7, .7, .7))
     for n, most in ((3, .006), (4, .07)):
         off = np.abs(filtered(root, "sudden%d" % n, frames, n) - wants[n]).max()
         assert off < most, "frame %d has the light of the frames around it: %.4f" % (n, off)
+    frames, wants = lit_scene((0, 0, 0, 0, .1, .1, .1, .1, .1))
+    off = np.abs(filtered(root, "sudden_gaps", frames, step=2) - wants[4])[:56].max()     # above the moving thing
+    assert off < .02, "with frames missing, the first lit frame has the dark of the one before: %.4f" % off
     frames, wants = lit_scene((0, 0, 0, 0, .6, .6, .6, .6, .6), glow=0, step=6)
     off = np.abs(filtered(root, "sudden_edge", frames) - wants[4])[31:35, 54:106].max()     # dark again in the next one
     assert off < .3, "a moved edge was taken for a wrong frame: %.4f" % off

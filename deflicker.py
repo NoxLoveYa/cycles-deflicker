@@ -319,13 +319,15 @@ void main() {
   // of those two is unlike the other somewhere there (where an edge has moved, one pixel can be dark in both though the
   // light came on all around it), or this frame is unlike both everywhere there (a flash; a dot is too small for that)
   float wrong = 0.0, sudden = 0.0;
-  if ((present & (5 << (REACH - 1))) == (5 << (REACH - 1))) {
-    float v = texelFetch(moving, ivec3(p, REACH), 0).r / move_s;
+  // the frames beside this one; where one of them is missing (every second frame rendered), those two further off
+  int side = (present & (5 << (REACH - 1))) == (5 << (REACH - 1)) ? 1 : 2;
+  int both = (1 << (REACH - side)) | (1 << (REACH + side));
+  if ((present & both) == both) {
     const ivec2 APART[5] = ivec2[5](ivec2(0), ivec2(16, 0), ivec2(-16, 0), ivec2(0, 16), ivec2(0, -16));
     float u = 0.0, everywhere = BIG;
     for (int i = 0; i < 5; i++) {
       ivec2 q = clamp(p + APART[i], ivec2(0), size - 1);
-      vec3 before = texelFetch(low, ivec3(q, REACH - 1), 0).rgb, after = texelFetch(low, ivec3(q, REACH + 1), 0).rgb;
+      vec3 before = texelFetch(low, ivec3(q, REACH - side), 0).rgb, after = texelFetch(low, ivec3(q, REACH + side), 0).rgb;
       vec3 own = texelFetch(low, ivec3(q, REACH), 0).rgb;
       float dim = min(top(before), top(after)) + 0.002;
       u = max(u, top(abs(after - before)) / dim);
@@ -333,11 +335,14 @@ void main() {
     }
     u = max(u, everywhere);
     sudden = 1.0 - exp(-u * u * u * u);
-    wrong = exp(-v * v * v * v) * (1.0 - sudden) * (1.0 - max(g[REACH - 1], g[REACH + 1]))
-            * seen[REACH - 1] * seen[REACH + 1];
-    if (wrong > 0.0) {
-      for (int k = 0; k < N; k++) g[k] = mix(g[k], seen[k], wrong);
-      g[REACH] = 1.0 - wrong;
+    if (side == 1) {        // only the two direct neighbours can tell that this frame is wrong
+      float v = texelFetch(moving, ivec3(p, REACH), 0).r / move_s;
+      wrong = exp(-v * v * v * v) * (1.0 - sudden) * (1.0 - max(g[REACH - 1], g[REACH + 1]))
+              * seen[REACH - 1] * seen[REACH + 1];
+      if (wrong > 0.0) {
+        for (int k = 0; k < N; k++) g[k] = mix(g[k], seen[k], wrong);
+        g[REACH] = 1.0 - wrong;
+      }
     }
   }
 
