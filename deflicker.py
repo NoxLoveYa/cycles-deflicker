@@ -32,7 +32,7 @@ import numpy as np
 import OpenImageIO as oiio
 from mathutils import Matrix
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 SETTINGS = {
     "fine0": .04,     # how far (squeezed light) a pixel may lie from the middle of the frames, its soft part taken off
