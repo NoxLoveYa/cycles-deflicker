@@ -4,7 +4,8 @@
 
 The frames are MultiLayer EXR files with the Combined and Depth passes, their names ending in the frame number. The
 cameras are read from the open .blend. Without a .blend, every NNNN.exr needs a NNNN.json beside it with its camera:
-{"place": 4x4 camera to world (no scale), "lens": 4x4 projection matrix}, both as lists of rows.
+{"place": 4x4 camera to world (no scale), "lens": 4x4 projection matrix}, both as lists of rows. Optional: "camera", the
+name of the camera, which tells a cut from a movement.
 Add --help after the -- for the options.
 
 Every frame is looked at together with the frames around it, each reprojected by depth and camera, in squeezed light
@@ -60,6 +61,10 @@ AGREE = .25           # pixels a vector may differ from what depth and camera sa
 # itself: following it is never exact
 OWN_TRUST = .15, .5
 OWN_LIGHT = .10, .25  # Emission pass: keep the frame's pixel wholly / not at all when the rest of it is below / above this
+# --passes: a pixel of a passes file is off when its depth lies this far (part of it) outside all the depths that its
+# frame has in the block of pixels about there; with more than this share of the pixels off, it shows something else
+SAME_DEPTH, DEPTH_BLOCK, DEPTH_OFF = .05, 8, .02
+NO_SHADERS = "the compute shaders do not build with this graphics card and Blender"
 
 # the colour at `at` (pixels) and in alpha whether that is inside the picture
 CUBIC = """
@@ -102,7 +107,8 @@ void main() {
 # Runs after WARP, once towards the earlier and once towards the later frames, and overwrites the layers of those pixels
 # only that show something moving on its own. Frame j is j frames from the middle one in that direction: cur<j> (colour
 # and depth), mv<j> (where its points were in the frame before, xy, and will be in the next one, zw; pixels, y down).
-# cams, row j: the matrix from camera j to camera j + 1 (its columns) and the lens of camera j.
+# cams, row j: the matrix from camera j to camera j + 1 (its columns), the lens of camera j, and what Cycles leaves out
+# of the vectors from j to j + 1: the movement by a change of lens shift, the same all over the picture.
 FOLLOW = """
 #define SKY (0.99 * FAR)
 // the point at `at` (pixels) with depth d of frame j, from the camera one frame on: where, and its depth there
@@ -116,8 +122,9 @@ vec3 onward(int j, vec2 at, float d, vec2 wh) {
   return vec3(vec2(q.x / q.w + 1.0, 1.0 - q.y / q.w) * 0.5 * wh - 0.5, q.w);
 }
 
-vec2 forward(int j, ivec2 q) { vec4 v = motion(j, q); return direction < 0 ? v.xy : v.zw; }
-vec2 backward(int j, ivec2 q) { vec4 v = motion(j, q); return direction < 0 ? v.zw : v.xy; }
+vec2 left_out(int j) { return texelFetch(cams, ivec2(5, j), 0).xy; }
+vec2 forward(int j, ivec2 q) { vec4 v = motion(j, q); return (direction < 0 ? v.xy : v.zw) + left_out(j); }
+vec2 backward(int j, ivec2 q) { vec4 v = motion(j, q); return (direction < 0 ? v.zw : v.xy) - left_out(j - 1); }
 
 // Whether the vector of pixel q of frame j says other than depth and camera. At blurred edges it is a mix of the
 // parallax of front and back, so anything between the nearest and the farthest depth around it agrees. The sky has no
@@ -175,7 +182,8 @@ void main() {
   vec2 at = vec2(q), v = forward(0, q);
   float d = scene(0, q).a;
   bool own = moving;                  // whether it has moved on its own so far: only then WARP is overruled
-  for (int j = 1; j <= count; j++) {
+  int j = 1;
+  for (; j <= count; j++) {
     vec3 by_camera = onward(j - 1, at, d, wh);
     vec2 next = moving ? at + v : by_camera.xy;
     ivec2 n = ivec2(floor(next + 0.5)), found = n;
@@ -188,12 +196,7 @@ void main() {
         float e = distance(backward(j, r), at - next) + 0.01 * distance(vec2(r), next);
         if (e < error) { error = e; found = r; }
       }
-    if (error > 0.5 + 0.2 * length(next - at)) {                 // hidden, or gone from the picture: the trail ends
-      if (own)
-        for (int k = j; k <= count; k++)
-          imageStore(dst, ivec3(p, REACH + direction * k), vec4(scene(0, p).rgb, 0));
-      return;
-    }
+    if (error > 0.5 + 0.2 * length(next - at)) break;            // hidden, or gone from the picture: the trail ends
     if (own) {
       imageStore(dst, ivec3(p, REACH + direction * j), colour_of(j, next + vec2(p - q), wh));
       // alpha of the middle frame, 1 everywhere else: how far the filtered picture is to be trusted here
@@ -207,6 +210,10 @@ void main() {
       own = own || moving;
     }
   }
+  // past the end of the trail the plain warp would show something else there
+  if (own)
+    for (; j <= REACH; j++)
+      imageStore(dst, ivec3(p, REACH + direction * j), vec4(scene(0, p).rgb, 0));
 }
 """
 
@@ -441,24 +448,26 @@ def texture(size, fmt, layers=0, data=None):
     return gpu.types.GPUTexture(size, format=fmt, **more)
 
 
-def out_of_memory(w, h, error):
+def out_of_memory(w, h, vectors, error):
     # 196 bytes a pixel of working textures and 16 for each frame held, 8 more with its vectors
-    need = w * h * (196 + 24 * (2 * REACH + 1)) / 1e9
+    need = w * h * (196 + (24 if vectors else 16) * (2 * REACH + 1)) / 1e9
     return Problem("not enough graphics card memory: %dx%d frames need about %.1f GB free (%s)" % (w, h, need, error))
 
 
 class Card:
     """The textures and programs for one picture size. Layer REACH of the arrays is the frame being filtered."""
 
-    def __init__(self, w, h):
+    def __init__(self, w, h, vectors=False):
         self.size = (w, h)
+        self.vectors = vectors                      # whether frames are held with their vectors
+        self.follow, self.followed = None, False    # the program of follow_all; whether it followed the last frame
         limit = gpu.capabilities.max_texture_size_get()
         if max(w, h) > limit:
             raise Problem("%dx%d frames are larger than the %d pixels this graphics card takes" % (w, h, limit))
         try:
             self.build_shaders()
         except Exception as e:
-            raise Problem("the compute shaders do not build with this graphics card and Blender: %s" % e) from e
+            raise Problem("%s: %s" % (NO_SHADERS, e)) from e
         n = 2 * REACH + 1
         tex = lambda fmt, layers=0, size=(w, h): texture(size, fmt, layers)
         try:
@@ -469,16 +478,13 @@ class Card:
             self.no_array, self.no_image = tex("RGBA16F", n, (1, 1)), tex("RGBA16F", size=(1, 1))  # for unused inputs
             self.tick = tex("RGBA32F", size=(8, 8))
         except Exception as e:
-            raise out_of_memory(w, h, e) from e
+            raise out_of_memory(w, h, vectors, e) from e
 
     def build_shaders(self):
         arr, two = "FLOAT_2D_ARRAY", "FLOAT_2D"
         define = "#define REACH %d\n" % REACH
         self.warp = shader(CUBIC + WARP, [(two, "cur"), (two, "src")], [("RGBA16F", arr, "dst")],
                            [("MAT4", "M"), ("VEC4", "lens"), ("INT", "layer"), ("INT", "grow")])
-        frames = [(two, "%s%d" % (name, j)) for name in ("cur", "mv") for j in range(REACH + 1)]
-        self.follow = shader(follow_source(), [*frames, (two, "cams")], [("RGBA16F", arr, "dst")],
-                             [("INT", "direction"), ("INT", "count")])
         inputs = [(arr, "colour"), (arr, "low"), (two, "one")]
         turns = [("IVEC2", "axis"), ("FLOAT", "sigma"), ("INT", "layer"), ("INT", "kind"), ("INT", "middle")]
         formats = ("RGBA16F", "R16F")
@@ -492,12 +498,23 @@ class Card:
         self.tickle = shader("void main() { imageStore(dst, ivec2(gl_GlobalInvocationID.xy), vec4(0)); }", [],
                              [("RGBA32F", two, "dst")])
 
+    def follow_shader(self):
+        """Built on first use: a card that refuses its many samplers still does everything else."""
+        if self.follow is None:
+            frames = [("FLOAT_2D", "%s%d" % (name, j)) for name in ("cur", "mv") for j in range(REACH + 1)]
+            try:
+                self.follow = shader(follow_source(), [*frames, ("FLOAT_2D", "cams")],
+                                     [("RGBA16F", "FLOAT_2D_ARRAY", "dst")], [("INT", "direction"), ("INT", "count")])
+            except Exception as e:
+                raise Problem("%s: %s; run without the Vector pass" % (NO_SHADERS, e)) from e
+        return self.follow
+
     def upload(self, pixels, fmt="RGBA32F"):
         buf = gpu.types.Buffer("FLOAT", pixels.size, pixels.reshape(-1))
         try:
             return texture(self.size, fmt, data=buf)
         except Exception as e:
-            raise out_of_memory(*self.size, e) from e
+            raise out_of_memory(*self.size, self.vectors, e) from e
 
     def wait(self):
         """Lets the card finish what it has, so that other programs come in between."""
@@ -558,40 +575,46 @@ class Card:
         self.wait()
 
     def follow_all(self, frames, vectors):
-        """Overrules the warp where something moves on its own, as far as frames with vectors follow one another."""
+        """Overrules the warp where something moves on its own, as far as the vectors lead from frame to frame. Gives
+        whether there was anything to follow."""
+        followed = False
         for direction in (-1, 1):
             count = 0
-            while count < REACH and direction * (count + 1) in vectors:
+            while count < REACH and leads(frames, vectors, direction * count, direction * (count + 1)):
                 count += 1
-            if not count or 0 not in vectors:
+            # where all vectors are zero and the camera stands still, nothing can count as moving
+            if not count or all(vectors[direction * j][1] for j in range(count + 1)):
                 continue
-            cams = np.zeros((REACH, 5, 4), np.float32)
+            followed = True
+            cams = np.zeros((REACH, 6, 4), np.float32)
             for j in range(count):
                 here, there = frames[direction * j][1], frames[direction * (j + 1)][1]
                 lens = here["lens"]
                 cams[j, :4] = (there["lens"] @ np.linalg.inv(there["place"]) @ here["place"]).T       # its columns
                 cams[j, 4] = lens[0, 0], lens[1, 1], lens[0, 2], lens[1, 2]
-            matrices = texture((5, REACH), "RGBA32F", data=gpu.types.Buffer("FLOAT", cams.size, cams.reshape(-1)))
-            sh = self.follow
+                cams[j, 5, :2] = shift_step(here, there, *self.size)
+            matrices = texture((6, REACH), "RGBA32F", data=gpu.types.Buffer("FLOAT", cams.size, cams.reshape(-1)))
+            sh = self.follow_shader()
             sh.bind()
             for j in range(REACH + 1):
                 off = direction * j if j <= count else 0
                 sh.uniform_sampler("cur%d" % j, frames[off][0])
-                sh.uniform_sampler("mv%d" % j, vectors[off])
+                sh.uniform_sampler("mv%d" % j, vectors[off][0])
             sh.uniform_sampler("cams", matrices)
             sh.image("dst", self.colour)
             sh.uniform_int("direction", direction)
             sh.uniform_int("count", count)
             self.run(sh)
             self.wait()
+        return followed
 
     def filter(self, frames, p, vectors=None):
-        """frames: offset -REACH..REACH -> (texture, camera); vectors: offset -> texture, for those that have them.
-        Gives the filtered middle frame as (h, w, 3) float32."""
+        """frames: offset -REACH..REACH -> (texture, camera); vectors: offset -> (texture, whether all zero), for those
+        that have them. Gives the filtered middle frame as (h, w, 3) float32."""
         h = self.size[1]
         present = sum(1 << (off + REACH) for off in frames)
         self.warp_all(frames)
-        self.follow_all(frames, vectors or {})
+        self.followed = self.follow_all(frames, vectors or {})
         for off in frames:
             self.soft_part(off + REACH, p["soft"])
         self.wait()
@@ -618,6 +641,30 @@ class Card:
             self.run(sh, min(BAND, h - row))
             self.wait()
         return np.array(self.out.read(), np.float32)[..., :3]
+
+
+def shift_step(here, there, w, h):
+    """What Cycles leaves out of the Vector pass between two cameras: the movement by a change of lens shift, as (right,
+    down) in pixels of a picture of w x h."""
+    a, b = here["lens"], there["lens"]
+    return -(b[0, 2] - a[0, 2]) * w / 2, (b[1, 2] - a[1, 2]) * h / 2
+
+
+def camera_moved(a, b):
+    """Whether going from camera a to b shows in the Vector pass: moved, turned or zoomed (a lens shift does not)."""
+    return (np.abs(a["place"] - b["place"]).max() > 1e-6 or
+            np.abs(a["lens"].diagonal()[:2] - b["lens"].diagonal()[:2]).max() > 1e-6)
+
+
+def leads(frames, vectors, a, b):
+    """Whether the vectors lead from frame a to frame b (offsets; see Card.filter for frames and vectors)."""
+    if a not in vectors or b not in vectors:
+        return False
+    here, there = frames[a][1], frames[b][1]
+    if here.get("camera") != there.get("camera"):  # a cut: Cycles wrote them as if the camera stayed the same one
+        return False
+    # all zero is right while everything pauses before a still camera; before a moving one it is motion blur
+    return not (vectors[a][1] or vectors[b][1]) or not camera_moved(here, there)
 
 
 def start_gpu():
@@ -719,6 +766,8 @@ def read_camera(path):
         camera = {k: np.array(data[k], np.float64) for k in ("place", "lens")}
         if any(v.shape != (4, 4) for v in camera.values()):
             raise ValueError("place and lens must be 4x4")
+        if "camera" in data:
+            camera["camera"] = data["camera"]
     except KeyError as e:
         raise BadCamera("%s has no %s" % (path, e)) from e
     except (OSError, ValueError, TypeError) as e:
@@ -729,7 +778,7 @@ def read_camera(path):
 
 
 def scene_camera(scene, n, w, h):
-    """The camera of frame n as the renderer used it, for a frame of w x h pixels."""
+    """The camera of frame n as the renderer used it, for a frame of w x h pixels, and which camera it is."""
     scene.frame_set(n)                      # also switches to the camera of the timeline marker
     if scene.camera is None or scene.camera.type != "CAMERA":
         raise Problem("the scene %r has no active camera at frame %d" % (scene.name, n))
@@ -741,7 +790,7 @@ def scene_camera(scene, n, w, h):
     r = scene.render
     lens = camera.calc_matrix_camera(depsgraph, x=w, y=h, scale_x=r.pixel_aspect_x, scale_y=r.pixel_aspect_y)
     # without the object's scale, which Cycles leaves out too
-    return {"place": np.array(camera.matrix_world.normalized()), "lens": np.array(lens)}
+    return {"place": np.array(camera.matrix_world.normalized()), "lens": np.array(lens), "camera": camera.name}
 
 
 def check_scene(scene, w, h):
@@ -758,8 +807,8 @@ def check_scene(scene, w, h):
 
 def read_layers(path):
     """Channels of the first view layer with colour and depth ("Combined.R", "Depth.Z", and "Vector.X", "Emission.R"
-    if rendered) -> (h, w) float32, the header entries to copy into the result, and what to say about the other layers
-    of the file ("" if none)."""
+    if rendered) -> (h, w) float32, the header entries to copy into the result, what to say about the other layers of
+    the file ("" if none), and the name of the view layer."""
     f = oiio.ImageInput.open(path)
     if not f:
         raise OSError(oiio.geterror())
@@ -797,19 +846,19 @@ def read_layers(path):
         raise Problem("%s has no Depth pass: turn on View Layer > Passes > Data > Depth (Z in older versions) and "
                       "render the frames again" % path)
     others = ", ".join(sorted(set(layers) - {both[0]}))
-    return layers[both[0]], header, others and "using view layer %s; ignored: %s" % (both[0], others)
+    return layers[both[0]], header, others and "using view layer %s; ignored: %s" % (both[0], others), both[0]
 
 
 def vectors(found):
     """(h, w, 4): the movement in pixels, x right and y down, to where the point was in the frame before and to where
-    it will be in the next one. None without a Vector pass, or with an empty one (motion blur, or all stands still)."""
+    it will be in the next one. None without a Vector pass; all zero with motion blur on, or when all stands still."""
     if not all("Vector." + c in found for c in "XYZW"):
         return None
     # Blender's: X, Y = before - here, Z, W = here - next, y up
     out = np.stack([found["Vector.X"], -found["Vector.Y"], -found["Vector.Z"], found["Vector.W"]], -1)
     np.nan_to_num(out, copy=False, posinf=0, neginf=0)
     np.clip(out, -6e4, 6e4, out=out)                                    # half float on the card
-    return out if out.any() else None
+    return out
 
 
 def own_light(found, colour):
@@ -825,6 +874,22 @@ def own_light(found, colour):
     keep[~(glow.max(-1) > .01)] = 0                                     # black, or not a number
     where = np.flatnonzero(keep)
     return (where, keep.reshape(-1)[where, None], np.minimum(colour.reshape(-1, 3)[where], 65504)) if where.size else None
+
+
+def depth_of(z):
+    """A Depth pass cut off at FAR_DEPTH; no depth counts as far away."""
+    return np.where(z > 0, np.minimum(z, FAR_DEPTH), FAR_DEPTH)
+
+
+def shows_else(z, again):
+    """Whether two Depth passes of the same size show different things. Not pixel by pixel: where blur, leaves or hair
+    mix front and back, the depth of a single pixel is a matter of chance (of most pixels, with much depth of field)."""
+    h, w = (s - s % DEPTH_BLOCK for s in z.shape)
+    z, again = (depth_of(d[:h, :w]).reshape(h // DEPTH_BLOCK, DEPTH_BLOCK, w // DEPTH_BLOCK, DEPTH_BLOCK)
+                for d in (z, again))
+    off = ((again < (1 - SAME_DEPTH) * z.min((1, 3), keepdims=True)) |
+           (again > (1 + SAME_DEPTH) * z.max((1, 3), keepdims=True)))
+    return bool(off.size and off.mean() > DEPTH_OFF)
 
 
 def load(path, with_camera, redo, passes=None):
@@ -845,7 +910,7 @@ def read_frame(path, with_camera, redo, passes=None):
     """What the card needs of a frame: (h, w, 4) squeezed light and depth; then its alpha (or None), its camera (None
     if it comes from the .blend), header entries, the note of read_layers, its vectors and its own light (see there;
     None without the pass). passes: folder to take those two from. Raises for a damaged frame."""
-    found, header, note = read_layers(path)
+    found, header, note, layer = read_layers(path)
     camera = read_camera(sidecar(path)) if with_camera else None
     z = found["Depth.Z"]
     out = np.empty((*z.shape, 4), np.float32)
@@ -860,20 +925,26 @@ def read_frame(path, with_camera, redo, passes=None):
     if passes:
         other = os.path.join(passes, os.path.basename(path))
         try:
-            found_in = read_layers(other)[0]
+            found_in, _, _, layer_in = read_layers(other)
         except Problem:
             raise
         except Exception as e:
             raise BadPasses("%s: %s" % (other, e)) from e
         if found_in["Depth.Z"].shape != z.shape:
             raise Problem("%s is not the size of its frame" % other)
+        if layer and layer_in and layer != layer_in:
+            raise Problem("%s holds view layer %s, its frame %s: render the passes from the same one" %
+                          (other, layer_in, layer))
         if not any(k.startswith(("Vector.", "Emission.", "Emit.")) for k in found_in):
             raise Problem("%s has neither a Vector nor an Emission pass" % other)
+        if shows_else(z, found_in["Depth.Z"]):
+            raise Problem("%s does not show what its frame shows (the depth differs): is it from another camera, frame "
+                          "range or view layer?" % other)
     else:
         found_in = found
     motion, glow = vectors(found_in), own_light(found_in, light)
     light /= 1 + np.maximum(np.maximum(out[..., 0:1], out[..., 1:2]), out[..., 2:3])
-    out[..., 3] = np.where(z > 0, np.minimum(z, FAR_DEPTH), FAR_DEPTH)        # no depth counts as far away
+    out[..., 3] = depth_of(z)
     alpha = found["Combined.A"].copy() if "Combined.A" in found else None
     return out, alpha, camera, header, note, motion, glow
 
@@ -962,20 +1033,28 @@ def main(argv):
         other = os.path.join(a.passes, os.path.basename(path))
         return os.path.exists(other) and os.path.getsize(other) > 0
 
+    unpassed = set()            # following: the frames that are there but for their passes
+
     def find():
         """The frames that are there: with camera files, one is there when its .json is. Following with --passes,
         its passes file has to be there too."""
         files = scan(a.frames)
         if follow:                              # an empty file is a renderer's placeholder, not a frame yet
-            files = {n: p for n, p in files.items() if os.path.exists(p) and os.path.getsize(p) and passed(p)}
-        return files if from_scene else {n: p for n, p in files.items() if os.path.exists(sidecar(p))}
+            files = {n: p for n, p in files.items() if os.path.exists(p) and os.path.getsize(p)}
+        if not from_scene:
+            files = {n: p for n, p in files.items() if os.path.exists(sidecar(p))}
+        if follow:
+            unpassed.clear()
+            unpassed.update(n for n, p in files.items() if not passed(p))
+        return {n: p for n, p in files.items() if n not in unpassed}
 
     paths = find()
     if follow:
         told = 0.0
         while not paths and a.first is None:
             if time.time() - told > 60:
-                say("waiting for the first frame in %s" % a.frames)
+                say("waiting for the passes of frames %s in %s" % (ranges(unpassed), a.passes) if unpassed else
+                    "waiting for the first frame in %s" % a.frames)
                 told = time.time()
             time.sleep(3)
             paths = find()
@@ -985,9 +1064,6 @@ def main(argv):
         files = scan(a.frames)
         if not files:
             raise Problem("no frames found in %s (looking for .exr files whose names end in a number)" % a.frames)
-        unpassed = [n for n, p in files.items() if not passed(p)]
-        if unpassed:
-            raise Problem("no file in %s for frames %s" % (a.passes, ranges(unpassed)))
         if not paths:
             raise Problem("no cameras: open the .blend (blender -b film.blend --python deflicker.py -- ...), "
                           "or put a camera .json beside every frame")
@@ -1007,6 +1083,11 @@ def main(argv):
 
     def need(n):
         return [m for m in range(n - REACH, n + REACH + 1) if m in film]
+
+    if not follow:
+        without = {m for n in wanted for m in need(n) if not passed(paths[m])}
+        if without:
+            raise Problem("no file in %s for frames %s" % (a.passes, ranges(without)))
 
     def done(n):
         return not a.overwrite and n in paths and os.path.exists(os.path.join(a.output, os.path.basename(paths[n])))
@@ -1030,7 +1111,11 @@ def main(argv):
 
     settings = {k: getattr(a, k) for k in SETTINGS}
     card, textures, loading = None, {}, {}
-    damaged, left, written, times = {}, [], 0, []       # damaged: frame -> (stamp of the files, unreadable since)
+    damaged, left, written, times = {}, [], 0, []       # damaged: frame -> (stamp of the files, unreadable since,
+    #                                                                       whether the passes file is at fault)
+    # frames with a Vector pass that says something, with one that is all zero, without one, and with one but no frame
+    # right before or after
+    moving, still, bare, alone = set(), set(), set(), set()
     said = set()
 
     def once(text):
@@ -1042,8 +1127,10 @@ def main(argv):
         return m in damaged and damaged[m][0] == stamp(paths[m], a.passes)
 
     def hopeless(m):
-        """Not worth waiting for. A camera .json says its frame is finished; without it, the file may be in writing."""
-        return m in paths and unchanged(m) and (not from_scene or time.time() - damaged[m][1] >= PATIENCE)
+        """Not worth waiting for. A camera .json says its frame is finished; without it, and for a passes file, the file
+        may be in writing."""
+        return (m in paths and unchanged(m) and
+                (not (from_scene or damaged[m][2]) or time.time() - damaged[m][1] >= PATIENCE))
 
     with ThreadPoolExecutor(READERS) as readers, ThreadPoolExecutor(WRITERS) as writers:
         writing = []
@@ -1079,7 +1166,8 @@ def main(argv):
                     except Exception as e:
                         say("damaged frame %d: %s" % (m, e))
                         before = damaged.get(m)
-                        damaged[m] = at, before[1] if before and before[0] == at else time.time()
+                        since = before[1] if before and before[0] == at else time.time()
+                        damaged[m] = at, since, isinstance(e, BadPasses)
                         if a.redo and not isinstance(e, (BadCamera, BadPasses)) and os.path.exists(sidecar(path)):
                             os.remove(sidecar(path))
                             say("removed %s, to have the frame rendered again" % sidecar(path))
@@ -1091,7 +1179,7 @@ def main(argv):
                     if card is None:
                         if from_scene:
                             check_scene(scene, w, h)
-                        card = Card(w, h)
+                        card = Card(w, h, motion is not None)
                     elif card.size != (w, h):
                         raise Problem("the frame size changes: frame %d is %dx%d, others are %dx%d" % (m, w, h, *card.size))
                     if from_scene:
@@ -1099,16 +1187,24 @@ def main(argv):
                         if bpy.app.autoexec_fail:
                             once("warning: Blender did not run a Python script of the .blend (%s): if this moves the "
                                  "camera, run again with -y" % bpy.app.autoexec_fail_message)
-                    for name, there in (("Vector", motion), ("Emission", glow)):
-                        if there is not None:
-                            once("using the %s pass" % name)
-                    if motion is not None:
-                        motion = card.upload(motion, "RGBA16F")
+                    if glow is not None:
+                        once("using the Emission pass")
+                    if motion is None:
+                        bare.add(m)
+                    else:
+                        empty = not motion.any()
+                        (still if empty else moving).add(m)
+                        card.vectors = True
+                        motion = card.upload(motion, "RGBA16F"), empty
                     textures[m] = card.upload(pixels), camera, alpha, header, path, motion, glow
                 if not missing or not follow or any(hopeless(m) for m in missing):
                     break
                 if time.time() - told > 60:
-                    say("waiting for frames %s (for frame %d)" % (ranges(missing), n))
+                    behind = unpassed.intersection(missing)
+                    if behind:
+                        say("waiting for the passes of frames %s in %s (for frame %d)" % (ranges(behind), a.passes, n))
+                    if len(behind) < len(missing):
+                        say("waiting for frames %s (for frame %d)" % (ranges(set(missing) - behind), n))
                     told = time.time()
                 time.sleep(3)
                 waited += 3
@@ -1125,6 +1221,10 @@ def main(argv):
                 raise Problem("%s is one of the frames under another path: give another output folder" % target)
             frame = card.filter({m - n: textures[m][:2] for m in need(n)}, settings,
                                 {m - n: textures[m][5] for m in need(n) if textures[m][5] is not None})
+            if card.followed:
+                once("using the Vector pass")
+            if textures[n][5] is not None and not {n - 1, n + 1}.intersection(need(n)):
+                alone.add(n)
             if glow is not None:
                 where, keep, own = glow
                 flat = frame.reshape(-1, 3)
@@ -1143,6 +1243,14 @@ def main(argv):
             w.result()
     if len(times) > 6:
         say("%.3f s a frame once running" % np.mean(times[3:]))
+    if moving or still:                                 # there is a Vector pass: say where it could not be used
+        if bare:
+            say("Vector pass missing on frames %s: what moves on its own is not followed there" % ranges(bare))
+        if not moving:
+            say("Vector pass empty on all frames: was motion blur on?")
+        if alone:
+            say("Vector pass not used on frames %s: neither the frame before nor the one after is there" %
+                ranges(alone))
     say("done: %d written, %d already there, left out: %s, damaged: %s" %
         (written, skipped, ranges(left), ranges(damaged)))
     if left or damaged:
