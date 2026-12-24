@@ -9,7 +9,7 @@ name of the camera, which tells a cut from a movement.
 Add --help after the -- for the options.
 
 Every frame is looked at together with the frames around it, each reprojected by depth and camera, in squeezed light
-x/(1+max). Its soft part (a small blur) follows a robust curve over time, so changing light neither lags nor flattens;
+x/(1+max). Its soft part (a small blur) follows a robust curve over time, which keeps pace with changing light;
 what is left (edges, texture, grain) is a robust mean, so a scratch or dot in one frame does not count.
 
 With the Vector pass, what moves on its own is followed along its way; with the Emission pass, pixels that only show
@@ -266,6 +266,7 @@ void main() {
 COMBINE = """
 #define N (2 * REACH + 1)
 #define BIG 1000.0
+#define SEEN 0.998      // of the blur around a place: less, and part of it was not seen
 vec3 median(inout vec3 a[N], int n) {          // per channel; unused places hold BIG
   for (int i = 0; i < N - 1; i++)
     for (int j = 0; j < N - 1 - i; j++) {
@@ -277,6 +278,7 @@ vec3 median(inout vec3 a[N], int n) {          // per channel; unused places hol
 }
 float top(vec3 v) { return max(v.r, max(v.g, v.b)); }
 float bi(float r) { float u = max(0.0, 1.0 - r * r); return u * u; }      // biweight
+float step_up(float u) { return 1.0 - exp(-u * u * u * u); }      // a change of light, relative to it: none .. sudden
 void around(ivec2 p, ivec2 size, out vec3 lo, out vec3 hi) {   // of the pixels next to p in the middle frame
   lo = vec3(BIG);
   hi = vec3(-BIG);
@@ -317,39 +319,82 @@ void main() {
   // the frames before and after show the same, but neither shows what this one does: this one is wrong, not the scene.
   // Not where the light changes suddenly, about twice as bright or more. Judged here and 16 px to each side: either one
   // of those two is unlike the other somewhere there (where an edge has moved, one pixel can be dark in both though the
-  // light came on all around it), or this frame is unlike both everywhere there (a flash; a dot is too small for that)
+  // light came on all around it), or this frame is unlike both everywhere there (a flash; a dot is too small for that).
+  // A frame says nothing about a place it has not seen (outside its picture, hidden): low's alpha is how much it saw.
   float wrong = 0.0, sudden = 0.0;
   // the frames beside this one; where one of them is missing (every second frame rendered), those two further off
   int side = (present & (5 << (REACH - 1))) == (5 << (REACH - 1)) ? 1 : 2;
   int both = (1 << (REACH - side)) | (1 << (REACH + side));
-  if ((present & both) == both) {
-    const ivec2 APART[5] = ivec2[5](ivec2(0), ivec2(16, 0), ivec2(-16, 0), ivec2(0, 16), ivec2(0, -16));
-    float u = 0.0, everywhere = BIG;
-    for (int i = 0; i < 5; i++) {
-      ivec2 q = clamp(p + APART[i], ivec2(0), size - 1);
-      vec3 before = texelFetch(low, ivec3(q, REACH - side), 0).rgb, after = texelFetch(low, ivec3(q, REACH + side), 0).rgb;
-      vec3 own = texelFetch(low, ivec3(q, REACH), 0).rgb;
-      float dim = min(top(before), top(after)) + 0.002;
-      u = max(u, top(abs(after - before)) / dim);
-      everywhere = min(everywhere, min(top(abs(own - before)), top(abs(own - after))) / dim);
+  // whether there is a frame up to two away before this one and after it; at an end, this frame stands for that side
+  bool ends = (present & (3 << (REACH - 2))) == 0 || (present & (3 << (REACH + 1))) == 0;
+  const ivec2 APART[5] = ivec2[5](ivec2(0), ivec2(16, 0), ivec2(-16, 0), ivec2(0, 16), ivec2(0, -16));
+  float u = 0.0, here = 0.0, everywhere = BIG, spread = 0.0, spread_here = 0.0;
+  int judged = 0;
+  for (int i = 0; i < 5; i++) {
+    ivec2 q = clamp(p + APART[i], ivec2(0), size - 1);
+    vec3 own = texelFetch(low, ivec3(q, REACH), 0).rgb;
+    // how much the light changes over the frames up to two away
+    vec3 least = vec3(BIG), most = vec3(-BIG);
+    float darkest = BIG;
+    for (int k = REACH - 2; k <= REACH + 2; k++) {
+      if (k == REACH || (present & (1 << k)) == 0) continue;
+      vec4 v = texelFetch(low, ivec3(q, k), 0);
+      if (v.a < SEEN) continue;
+      least = min(least, v.rgb);
+      most = max(most, v.rgb);
+      darkest = min(darkest, top(v.rgb));
     }
-    u = max(u, everywhere);
-    sudden = 1.0 - exp(-u * u * u * u);
-    if (side == 1) {        // only the two direct neighbours can tell that this frame is wrong
-      float v = texelFetch(moving, ivec3(p, REACH), 0).r / move_s;
-      wrong = exp(-v * v * v * v) * (1.0 - sudden) * (1.0 - max(g[REACH - 1], g[REACH + 1]))
-              * seen[REACH - 1] * seen[REACH + 1];
-      if (wrong > 0.0) {
-        for (int k = 0; k < N; k++) g[k] = mix(g[k], seen[k], wrong);
-        g[REACH] = 1.0 - wrong;
+    if (i == 0 && darkest < BIG) spread_here = top(most - least) / (max(darkest, 0.0) + 0.002);
+    if (ends && darkest < BIG) {
+      least = min(least, own);
+      most = max(most, own);
+      darkest = min(darkest, top(own));
+    }
+    if (darkest < BIG) spread = max(spread, top(most - least) / (max(darkest, 0.0) + 0.002));
+    if ((present & both) != both) continue;
+    vec4 before = texelFetch(low, ivec3(q, REACH - side), 0), after = texelFetch(low, ivec3(q, REACH + side), 0);
+    if (min(before.a, after.a) < SEEN) continue;
+    float dim = max(0.0, min(top(before.rgb), top(after.rgb))) + 0.002;     // Catmull-Rom can go below 0
+    float change = top(abs(after.rgb - before.rgb)) / dim;
+    u = max(u, change);
+    if (i == 0) here = change;
+    everywhere = min(everywhere, min(top(abs(own - before.rgb)), top(abs(own - after.rgb))) / dim);
+    judged++;
+  }
+  if (judged >= 3) u = max(u, everywhere);
+  sudden = step_up(u);
+  float shrink = max(sudden, step_up(spread));
+  // a change seen only to the sides says nothing about a pixel that stands out from all pixels three away (a dot)
+  float sudden_here = step_up(here), shrink_here = max(sudden_here, step_up(spread_here));
+  if (sudden > sudden_here || shrink > shrink_here) {
+    vec3 lo = vec3(BIG), hi = vec3(-BIG), mine = texelFetch(colour, ivec3(p, REACH), 0).rgb;
+    for (int j = -3; j <= 3; j++)
+      for (int i = -3; i <= 3; i++) {
+        ivec2 r = p + ivec2(i, j);
+        if (max(abs(i), abs(j)) != 3 || any(lessThan(r, ivec2(0))) || any(greaterThanEqual(r, size))) continue;
+        vec3 w = texelFetch(colour, ivec3(r, REACH), 0).rgb;
+        lo = min(lo, w);
+        hi = max(hi, w);
       }
+    float dot_here = clamp(top(abs(mine - clamp(mine, lo, hi))) / fine_s - 1.0, 0.0, 1.0);
+    sudden = mix(sudden, min(sudden, sudden_here), dot_here);
+    shrink = mix(shrink, min(shrink, shrink_here), dot_here);
+  }
+  if (side == 1 && (present & both) == both) {      // only the two direct neighbours can tell that this frame is wrong
+    float v = texelFetch(moving, ivec3(p, REACH), 0).r / move_s;
+    wrong = exp(-v * v * v * v) * (1.0 - sudden) * (1.0 - max(g[REACH - 1], g[REACH + 1]))
+            * seen[REACH - 1] * seen[REACH + 1];
+    if (wrong > 0.0) {
+      for (int k = 0; k < N; k++) g[k] = mix(g[k], seen[k], wrong);
+      g[REACH] = 1.0 - wrong;
     }
   }
 
-  // frames lit unlike this one count less: where light changes fast, the window closes by itself. In a sudden change
-  // the floors for grain shrink with the picture: in the dark a little light of another frame is a lot to the eye
-  float like_s = max(mix(pc.x + pc.y * b, min(pc.x, 0.5 * b) + 0.4 * pc.y * b, sudden), 1e-6);
-  float lim_s = max(mix(pc.z, min(pc.z, 0.5 * b), sudden) + pc.w * b, 1e-6);
+  // frames lit unlike this one count less: where light changes fast, the window closes by itself. Where it changes a
+  // lot within two frames the floors for grain shrink with the picture: in the dark a little light of another frame is
+  // a lot to the eye. Only a change from the frame before to the one after also narrows what grows with brightness
+  float like_s = max(mix(pc.x, min(pc.x, 0.5 * b), shrink) + pc.y * b * mix(1.0, 0.4, sudden), 1e-6);
+  float lim_s = max(mix(pc.z, min(pc.z, 0.5 * b), shrink) + pc.w * b, 1e-6);
   for (int k = 0; k < N; k++) {
     if (k == REACH || g[k] == 0.0) continue;
     float v = top(abs(m[k] - m[REACH])) / like_s;
