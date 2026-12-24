@@ -36,12 +36,12 @@ def clean(n):
 
 
 def save(path, a, depth=True, alpha=None):
-    """A grey MultiLayer-style EXR."""
+    """A grey MultiLayer-style EXR; depth: True for 3 everywhere, or an array."""
     channels = {"V.Combined.R": a, "V.Combined.G": a, "V.Combined.B": a}
     if alpha is not None:
         channels["V.Combined.A"] = alpha
-    if depth:
-        channels["V.Depth.Z"] = np.full_like(a, 3.0)
+    if depth is not False:
+        channels["V.Depth.Z"] = np.full_like(a, 3.0) if depth is True else depth
     spec = oiio.ImageSpec(a.shape[1], a.shape[0], len(channels), "half")
     spec.channelnames = tuple(channels)
     f = oiio.ImageOutput.create(path)
@@ -65,6 +65,47 @@ def make(folder, n, name="%04d", camera=True, picture=None, **how):
 def sign(folder, n, name="%04d", lens=LENS):
     with open(os.path.join(folder, name % n + ".json"), "w") as f:
         json.dump({"place": np.eye(4).tolist(), "lens": lens}, f)
+
+
+def save_parts(path, *parts):
+    """A small multi-part EXR: per part (view layer, {"view": name, "depth": False, or a field of the image spec})."""
+    specs = []
+    for i, (layer, extra) in enumerate(parts):
+        extra = dict(extra)
+        names = [".Combined.R", ".Combined.G", ".Combined.B"] + [".Depth.Z"] * extra.pop("depth", True)
+        spec = oiio.ImageSpec(W, H, len(names), "half")
+        spec.channelnames = [layer + c for c in names]
+        spec.attribute("name", "part%d" % i)
+        for key, value in extra.items():
+            if key == "view":
+                spec.attribute(key, value)
+            else:
+                setattr(spec, key, value)
+        specs.append(spec)
+    f = oiio.ImageOutput.create(path)
+    assert f.open(path, tuple(specs)), f.geterror()
+    for i, spec in enumerate(specs):
+        if i:
+            assert f.open(path, spec, "AppendSubimage"), f.geterror()
+        assert f.write_image(np.full((spec.height, spec.width, spec.nchannels), .3, np.float32)), f.geterror()
+    f.close()
+
+
+class Clock:
+    """deflicker's time, moved on by its own naps only; `then` maps seconds to what happens at that time."""
+
+    def __init__(self, then=()):
+        self.start = self.now = 1000.0
+        self.then = dict(then)
+
+    def time(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+        assert self.now - self.start < 1000, "waiting for ever"
+        for when in [w for w in self.then if self.now - self.start >= w]:
+            self.then.pop(when)()
 
 
 def film(folder, numbers, **how):
@@ -254,9 +295,54 @@ def damaged_frame(root):
         assert code == 1 and "damaged frame 13" in said
         assert sorted(os.listdir(out)) == exrs(range(9))
         assert snapshot(src) == before, "the input folder was touched"
-    assert run(src, os.path.join(root, "redone"), "--redo")[0] == 1
+    with replaced(deflicker, "AGAIN", 0):
+        assert run(src, os.path.join(root, "redone"), "--redo")[0] == 1
     assert not os.path.exists(os.path.join(src, "0013.json"))
     assert sorted(f for f in before if f != "0013.json") == sorted(os.listdir(src))
+
+
+def moving_camera(root):
+    """A textured wall, a camera that slides sideways while its lens shift changes: with the right cameras the grain
+    goes, with wrong ones it does not."""
+    depth, shot = 3.0, 8
+    y, x = np.mgrid[0:H, 0:W]
+    ndc_x, ndc_y = (x + .5) / W * 2 - 1, (y + .5) / H * 2 - 1
+
+    def camera(n):
+        place, lens = np.eye(4), np.array(LENS)
+        place[0, 3] = .05 * n                          # about 3 pixels a frame
+        lens[0, 2], lens[1, 2] = .03 * n, -.02 * n     # lens shift, about 2 more
+        return place, lens
+
+    def wall(n):
+        place, lens = camera(n)
+        u = (ndc_x + lens[0, 2]) * depth / lens[0, 0] + place[0, 3]
+        v = (-ndc_y + lens[1, 2]) * depth / lens[1, 1]
+        return (.3 + .08 * np.sin(19 * u + 9 * v) + .06 * np.sin(-11 * u + 27 * v)
+                + .05 * np.sin(31 * u - 15 * v)).astype(np.float32)
+
+    src = os.path.join(root, "slide")
+    for n in range(2 * shot + 1):
+        make(src, n, picture=wall(n) + rng.normal(0, .012, (H, W)).astype(np.float32), camera=False)
+
+    def error(tag, cameras):
+        for n in range(2 * shot + 1):
+            place, lens = cameras(n)
+            with open(os.path.join(src, "%04d.json" % n), "w") as f:
+                json.dump({"place": place.tolist(), "lens": lens.tolist()}, f)
+        out = os.path.join(root, "slide_" + tag)
+        assert run(src, out, "--first", shot, "--last", shot)[0] == 0
+        return float(np.abs(result(out, shot)[..., 0] - wall(shot))[24:-24, 40:-40].mean())
+
+    noise = float(np.abs(result(src, shot)[..., 0] - wall(shot))[24:-24, 40:-40].mean())
+    right = error("right", camera)
+    wrong = {"standing": error("standing", lambda n: camera(shot)),
+             "no shift": error("noshift", lambda n: (camera(n)[0], np.array(LENS))),
+             "backwards": error("backwards", lambda n: camera(2 * shot - n))}
+    print("error against the clean wall: noisy %.5f, right cameras %.5f, wrong %s" %
+          (noise, right, ", ".join("%s %.5f" % kv for kv in wrong.items())))
+    assert right < .55 * noise, "the moving camera was not followed"
+    assert min(wrong.values()) > 2 * noise, "wrong cameras went unnoticed: this test proves nothing"
 
 
 def scene_cameras(root):
@@ -313,11 +399,236 @@ def open_blend(root):
     assert os.stat(blend).st_mtime_ns == before, "the .blend was saved"
 
 
+def same_folder_other_way(root):
+    """The frames' folder reached by a path that resolving does not lead back (a share, a mapped drive)."""
+    src = film(os.path.join(root, "same"), range(3))
+    before = snapshot(src)
+    link = os.path.join(root, "link")
+    if sys.platform == "win32":
+        import _winapi
+        _winapi.CreateJunction(src, link)
+    else:
+        os.symlink(src, link)
+    with replaced(deflicker.os.path, "realpath", os.path.abspath):
+        refused("output folder", src, link, "--overwrite")
+        refused("output folder", src, os.path.join(link, "sub", "deeper"))
+    os.rmdir(link) if sys.platform == "win32" else os.remove(link)
+    share = "\\\\localhost\\%s$%s" % (src[0], src[2:])
+    if sys.platform == "win32" and os.path.isdir(share):
+        refused("output folder", src, share, "--overwrite")
+    else:
+        print("note: no administrative share here, that case is not run")
+    # a result that is one of the frames under another name
+    out = os.path.join(root, "linked")
+    os.makedirs(out)
+    os.link(os.path.join(src, "0001.exr"), os.path.join(out, "0001.exr"))
+    refused("one of the frames", src, out, "--overwrite")
+    assert snapshot(src) == before, "the input folder was touched"
+
+
+def bright_light(root):
+    """Very bright light keeps its value; a one-frame firefly still goes."""
+    values = [.18, 50, 100, 1000, 20000]
+    step = W // len(values)
+    src, out = os.path.join(root, "bright"), os.path.join(root, "bright_out")
+    for n in range(5):
+        a = np.zeros((H, W), np.float32)
+        for i, v in enumerate(values):
+            a[:, i * step:(i + 1) * step] = v
+        if n == 2:
+            a[20:22, 4:6] = 5000
+        make(src, n, picture=a)
+    assert run(src, out)[0] == 0
+    got = result(out, 2)[..., 0]
+    for i, v in enumerate(values):
+        have = float(got[48, i * step + step // 2])
+        near = .025 if v < 100 else .005        # up to 100 the half float steps of the filter still show
+        assert abs(have / v - 1) < near, "light of %g came out as %g" % (v, have)
+    assert got[20:22, 4:6].max() < .25, "the firefly is still there"
+
+
+def unsupported_frames(root):
+    """Stereo, cropped, negative numbers, an old Blender: said, not quietly half done."""
+    out = os.path.join(root, "never")
+    for name, words, parts in (
+            ("views", "stereo", [("V", {"view": "left"}), ("V", {"view": "right"})]),
+            ("view", "stereo", [("V", {"view": "left"})]),
+            ("twice", "stereo", [("V", {}), ("V", {})]),
+            ("shifted", "cropped", [("V", {"x": 8, "full_width": W + 8})]),
+            ("partial", "cropped", [("V", {"full_height": H + 8})])):
+        src = os.path.join(root, name)
+        os.makedirs(src)
+        save_parts(os.path.join(src, "0001.exr"), *parts)
+        sign(src, 1)
+        refused(words, src, out)
+    refused("negative frame numbers", film(os.path.join(root, "negative"), [5], name="-%04d"), out)
+    with replaced(deflicker, "gpu", SimpleNamespace()):
+        refused("needs Blender 5.2", os.path.join(root, "src"), out)
+    scene = bpy.context.scene
+    scene.render.use_multiview = True
+    try:
+        deflicker.check_scene(scene, W, H)
+        raise AssertionError("a stereo .blend was accepted")
+    except deflicker.Problem as e:
+        assert "stereo" in str(e)
+    finally:
+        scene.render.use_multiview = False
+
+
+def other_layers(root):
+    """A compositor result and further view layers are named, once."""
+    src, out = os.path.join(root, "layers"), os.path.join(root, "layers_out")
+    os.makedirs(src)
+    for n in range(3):
+        save_parts(os.path.join(src, "%04d.exr" % n), ("Composite", {"depth": False}), ("V", {}), ("W", {}))
+        sign(src, n)
+    code, said = run(src, out)
+    assert code == 0 and said.count("ignored:") == 1, said
+    assert "using view layer V; ignored: Composite, W" in said, said
+
+
+def camera_files(root):
+    """Only `place` and `lens` are read; --redo never deletes a .json for being wrong, nor after one failed read."""
+    src = film(os.path.join(root, "cameras"), range(3))
+    path = os.path.join(src, "0001.json")
+    with open(path, "w") as f:
+        json.dump({"place": np.eye(4).tolist(), "lens": LENS, "name": "Camera"}, f)
+    assert run(src, os.path.join(root, "extra"))[0] == 0
+    for i, (content, words) in enumerate((('{"seed": 1}', "has no 'place'"), ('{"place": 1, "lens": 2}', "4x4"),
+                                          ('{"place": ', "Expecting value"))):
+        with open(path, "w") as f:
+            f.write(content)
+        code, said = run(src, os.path.join(root, "wrong%d" % i), "--redo")
+        assert code == 1 and "damaged frame 1" in said and words in said, said
+        assert os.path.exists(path), "--redo deleted a camera file that was only wrong"
+    sign(src, 1)
+    real, fail = deflicker.read_layers, [1]
+
+    def flaky(p):
+        if p.endswith("0001.exr") and fail:
+            fail.pop()
+            raise OSError("the network name is no longer available")
+        return real(p)
+
+    clock = Clock()
+    with replaced(deflicker, "read_layers", flaky), replaced(deflicker, "time", clock):
+        assert run(src, os.path.join(root, "flaky"), "--redo")[0] == 0
+    assert clock.now - clock.start == deflicker.AGAIN and os.path.exists(path)
+
+
+def impossible_settings(root):
+    src, out = os.path.join(root, "src"), os.path.join(root, "settings")
+    for bad in (["--soft", 0], ["--soft=-1"], ["--soft", "nan"], ["--span", 0], ["--span", "inf"], ["--ridge=-1"],
+                *[["--%s0" % n, 0, "--%s1" % n, 0] for n in ("fine", "move", "like", "limit")]):
+        with contextlib.redirect_stderr(io.StringIO()):
+            assert run(src, out, *bad)[0] == 2, "accepted: %s" % bad
+    assert not os.path.exists(out)
+    # one of each pair at 0 is fine, also on black, where the other part is all there is
+    black = os.path.join(root, "black")
+    for n in range(5):
+        make(black, n, picture=np.zeros((H, W), np.float32))
+    out = os.path.join(root, "black_out")
+    assert run(black, out, "--fine0", 0, "--move0", 0, "--like0", 0, "--limit0", 0)[0] == 0
+    assert (result(out, 2) == 0).all(), "black did not stay black"
+
+
+def writing_fails(root):
+    """Nothing half written stays behind, and two runs have temporary files of their own."""
+    target = os.path.join(root, "write", "0001.exr")
+    os.makedirs(target)                     # a folder in the way: nothing can replace it
+    temporary = []
+
+    def replace(a, b, real=os.replace):
+        temporary.append(a)
+        real(a, b)
+
+    with replaced(deflicker.os, "replace", replace):
+        try:
+            deflicker.write(target, np.zeros((8, 8, 3), np.float32), [])
+            raise AssertionError("written over a folder")
+        except deflicker.Problem as e:
+            assert "cannot replace" in str(e) and "open in another program" in str(e), e
+    assert os.listdir(os.path.dirname(target)) == ["0001.exr"], "a temporary file stayed behind"
+    assert str(os.getpid()) in os.path.basename(temporary[0])
+
+
+def names_and_depth(root):
+    """A folder with # in its name, a number far from the others, pixels without depth."""
+    src = film(os.path.join(root, "shot#3"), range(3))
+    assert run(src, os.path.join(root, "hash_out"))[0] == 0
+    assert sorted(os.listdir(os.path.join(root, "hash_out"))) == exrs(range(3))
+    far = film(os.path.join(root, "far"), [1, 2, 10 ** 12])      # listing every missing number would not end
+    code, said = run(far, os.path.join(root, "far_out"), "--first", 1, "--last", 1)
+    assert code == 0 and "frames 3-999999999999 are not there" in said, said
+    z = np.full((H, W), 3.0, np.float32)
+    z[:, 40], z[:, 41] = 0, -1
+    path = os.path.join(root, "depth.exr")
+    save(path, np.full((H, W), .3, np.float32), depth=z)
+    got = deflicker.load(path, False, False)[0][0, 39:43, 3]
+    assert got.tolist() == [3, deflicker.FAR_DEPTH, deflicker.FAR_DEPTH, 3], got
+
+
+def follow_blend(root):
+    """--follow with a .blend (open_blend has one open): placeholders and files still being written are waited for."""
+    def follow_it(src, tag, clock):
+        out = os.path.join(root, tag)
+        with replaced(deflicker, "time", clock):
+            code, said = run(src, out, "--follow", 7)
+        assert code == 0 and sorted(os.listdir(out)) == exrs(range(1, 8)), said
+
+    src = film(os.path.join(root, "holder"), range(1, 5), camera=False)
+    open(os.path.join(src, "0005.exr"), "w").close()                  # empty for 90 s, then rendered
+    follow_it(src, "holder_out", Clock({90: lambda: film(src, range(5, 8), camera=False)}))
+
+    def whole_and_half(tag):
+        src = film(os.path.join(root, tag), range(1, 8), camera=False)
+        path = os.path.join(src, "0005.exr")
+        with open(path, "rb") as f:
+            good = f.read()
+
+        def put(size):
+            with open(path, "wb") as f:
+                f.write(good[:size])
+
+        put(600)
+        return src, put
+
+    src, put = whole_and_half("race")                                 # finished right after the failed read
+    real, first = deflicker.read_layers, [1]
+
+    def read(p):
+        try:
+            return real(p)
+        finally:
+            if p.endswith("0005.exr") and first:
+                first.clear()
+                put(None)
+
+    with replaced(deflicker, "read_layers", read):
+        follow_it(src, "race_out", Clock())
+    src, put = whole_and_half("slow")                                 # grows now and then, for more than 60 s
+    follow_it(src, "slow_out", Clock({50: lambda: put(800), 100: lambda: put(None)}))
+
+
+def blocked_driver(root):
+    """A camera driven by Python that Blender may not run stands still: said once. Opens another .blend."""
+    blend = os.path.join(root, "driver.blend")
+    driver = bpy.context.scene.camera.driver_add("location", 0).driver
+    driver.type, driver.expression = "SCRIPTED", "[frame * 2.0 for _ in range(1)][0]"
+    bpy.ops.wm.save_as_mainfile(filepath=blend)
+    bpy.ops.wm.open_mainfile(filepath=blend, use_scripts=False)
+    src = film(os.path.join(root, "driven"), range(1, 4), camera=False)
+    code, said = run(src, os.path.join(root, "driven_out"))
+    assert code == 0 and said.count("run again with -y") == 1, said
+
+
 def main():
     root = tempfile.mkdtemp(prefix="deflicker_test_")
     try:
-        for check in (picture_quality, existing_results, refusals, numbering, alpha_and_black, moving_object, follow,
-                      damaged_frame, scene_cameras, open_blend):
+        for check in (picture_quality, existing_results, refusals, same_folder_other_way, numbering, alpha_and_black,
+                      bright_light, moving_object, moving_camera, follow, damaged_frame, camera_files,
+                      impossible_settings, unsupported_frames, other_layers, writing_fails, names_and_depth,
+                      scene_cameras, open_blend, follow_blend, blocked_driver):   # the last three open .blend files
             check(root)
             print("PASS %s" % check.__name__, flush=True)
         print("all tests passed")
