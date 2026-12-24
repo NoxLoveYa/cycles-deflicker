@@ -144,10 +144,13 @@ its frame (another camera or view layer, frames far off) is refused; one that is
 
 On one scene only:
 
-- Change from frame to frame on lit keyboard keys: 7.59 without, 3.82 with (levels of 255). On the still desk pad:
+- Change from frame to frame on lit keyboard keys: 7.59 without, 3.85 with (levels of 255). On the still desk pad:
   0.94 to 0.56.
-- 0.16 s a frame at 2560×1440 on an RTX 5080, while other programs were using the card. That was with camera files;
-  with a .blend, Blender also evaluates the scene for every frame.
+- Where a key lights up suddenly, the largest error against the raw frame (levels of 255) is 27.6 with the two passes
+  and 69.7 without them. Version 0.2.0: 158.9 and 158.6.
+- 0.13 s a frame at 2560×1440 on an RTX 5070 Ti laptop with nothing else running on the card, 0.37 s with the two
+  passes (median of nine runs). That was with camera files; with a .blend, Blender also evaluates the scene for every
+  frame.
 - No measurable lag. In fast light the change between frames is 8 % below that of a cleaner reference render.
 
 Things that move on their own, on a test scene rendered with 6 samples and denoised: mean error against a 512-sample
@@ -155,16 +158,14 @@ render, in levels of 255.
 
 | Part of the picture | render | filtered without the two passes | with them |
 |---|---|---|---|
-| faces of a sliding, turning cube | 1.4 | 5.6 | 1.4 |
-| its edges | 2.5 | 7.6 | 2.8 |
-| thin swinging rod | 4.8 | 26.6 | 4.7 |
-| falling particles | 9.2 | 26.0 | 8.7 |
-| scrolling screen | 0.7 | 8.0 | 0.7 |
+| faces of a sliding, turning cube | 1.4 | 3.1 | 1.4 |
+| its edges | 2.6 | 6.2 | 2.9 |
+| thin swinging rod | 4.9 | 20.9 | 4.7 |
+| falling particles | 9.3 | 25.9 | 8.8 |
+| scrolling screen | 0.7 | 7.9 | 0.7 |
 | edge of the screen | 2.2 | 6.2 | 2.6 |
-| beside moving things | 1.16 | 1.33 | 1.25 |
-| still parts | 1.0 | 0.9 | 0.9 |
-
-The time the two passes add has not been measured cleanly: other programs were using the card.
+| beside moving things | 1.24 | 1.38 | 1.31 |
+| still parts | 1.1 | 0.9 | 0.9 |
 
 ## Tests
 
