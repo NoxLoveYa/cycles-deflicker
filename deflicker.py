@@ -63,7 +63,7 @@ OWN_TRUST = .15, .5
 OWN_LIGHT = .10, .25  # Emission pass: keep the frame's pixel wholly / not at all when the rest of it is below / above this
 # --passes: a pixel of a passes file is off when its depth lies this far (part of it) outside all the depths that its
 # frame has in the block of pixels about there; with more than this share of the pixels off, it shows something else.
-# A frame does not see a point where all it has there is nearer than the point by more than SAME_DEPTH.
+# A frame does not see a point where any pixel that makes its colour is nearer than the point by more than SAME_DEPTH.
 SAME_DEPTH, DEPTH_BLOCK, DEPTH_OFF = .05, 8, .02
 NO_SHADERS = "the compute shaders do not build with this graphics card and Blender"
 

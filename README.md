@@ -115,9 +115,9 @@ its frame (another camera or view layer, frames far off) is refused; one that is
   lights up, for one.
 - A sharp change of light (about twice as bright or more) is protected from removal, so **a wide flash in one frame
   can stay**, wanted or not. It may come out softened (all of a picture going from 0.01 to 0.02 for one frame comes out
-  at 0.0146), and it can disappear where the frames beside it cannot see the same surface: at a camera cut, or where
-  something has just moved out of the way. Next to such a change the dark keeps more of its grain, and something wider
-  than 3 pixels that is in one frame only can stay.
+  at 0.0146), and it can disappear where the frames beside it cannot see the same surface: at a camera cut, where
+  something has just moved out of the way, or behind dense detail such as grass or a fence. Next to such a change the
+  dark keeps more of its grain, and something wider than 3 pixels that is in one frame only can stay.
 - Some specks near a sharp change of light can stay too: one right beside it (within about 3 pixels), a faint one (0.05
   on black, say) within about 20 pixels, two within about 3 pixels of each other, or, without the Vector pass, one
   between two moving things.
