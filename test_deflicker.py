@@ -369,14 +369,15 @@ def sudden_light(root):
 
 def dark_before_light(root):
     """Black stays black before a faint light comes on: two frames before it too, at the start of the film, with uneven
-    gaps, and in the first frame after a cut, where the frames before are there but have not seen this place (also with
-    the next frame missing)."""
+    gaps, with the next two frames missing, and in the first frame after a cut, where the frames before are there but
+    have not seen this place (also with the next frame missing)."""
     black, lit = np.zeros((H, W), np.float32), np.full((H, W), .02, np.float32)
     elsewhere = np.eye(4)
     elsewhere[0, 3] = 6                                                    # far outside what the other frames see
     for name, first, numbers, look, cut in (
             ("two_before", 4, range(9), (2, 3), 0), ("at_start", 1, range(9), (0,), 0),
-            ("uneven", 4, (0, 1, 3, 4, 6, 7, 8), (3,), 0), ("after_cut", 5, range(9), (4,), 4),
+            ("uneven", 4, (0, 1, 3, 4, 6, 7, 8), (3,), 0), ("two_missing", 7, (0, 1, 2, 3, 4, 7, 8), (4,), 0),
+            ("after_cut", 5, range(9), (4,), 4),
             ("after_cut_gap", 6, (0, 1, 2, 3, 4, 6, 7, 8), (4,), 4)):
         src = os.path.join(root, name)
         for n in numbers:
@@ -442,6 +443,23 @@ def pan_into_light(root):
     assert run(src, out, "--first", 4, "--last", 4)[0] == 0
     off = np.abs(result(out, 4)[44:50, 84:90, 0] - .004).max()
     assert off < .02, "something passing behind a post was taken for a change of light: %.4f is left" % off
+
+    # nor does a thin bright wire in front, which gives its colour to pixels whose other neighbours are the wall
+    src, out = os.path.join(root, "wire"), os.path.join(root, "wire_out")
+    for n in range(9):
+        j = n - 4
+        cover = np.clip(1 - np.abs(x - (60 - 41.25 * j)), 0, 1)    # one pixel wide, antialiased; the wall goes half as far
+        want = np.tile(.004 + .496 * cover, (H, 1))
+        a = want + noise.normal(0, 1, (H, W)).astype(np.float32) * (.0004 + .01 * want)
+        if n == 4:
+            a[44:50, 96:102] += .5
+        place = np.eye(4)
+        place[0, 3] = 20.625 * j * 3.0 * 2 / (LENS[0][0] * W)
+        make(src, n, picture=a.astype(np.float32), depth=np.tile(np.where(cover >= .5, 1.5, 3.0), (H, 1)), camera=False)
+        sign(src, n, place=place)
+    assert run(src, out, "--first", 4, "--last", 4)[0] == 0
+    off = np.abs(result(out, 4)[44:50, 96:102, 0] - .004).max()
+    assert off < .02, "a wire passing by was taken for a change of light: %.4f of the patch is left" % off
 
 
 def specks(root):
@@ -1048,19 +1066,36 @@ def bright_light(root):
     assert got[20:22, 4:6].max() < .25, "the firefly is still there"
 
     src, out = os.path.join(root, "beside"), os.path.join(root, "beside_out")
-    fireflies = {17: (slice(20, 22), slice(4, 6)), 5: (slice(36, 38), slice(27, 29))}     # pixels to the light
+    fireflies = {"17 pixels from the light": (slice(20, 22), slice(4, 6), 5),
+                 "5 pixels from the light": (slice(36, 38), slice(27, 29), 5),
+                 "3 pixels from a still bright trim": (slice(20, 22), slice(48, 50), .5)}
     for n in range(5):                                           # on black, with a light switching on
         a = np.zeros((H, W), np.float32)
+        a[:, 51:53] = .8                                         # the trim, in every frame
         if n >= 2:
             a[12:32, 22:34] = .5
         if n == 2:
-            for there in fireflies.values():
-                a[there] = 5
+            for rows, columns, value in fireflies.values():
+                a[rows, columns] = value
         make(src, n, picture=a)
     assert run(src, out, "--first", 2, "--last", 2)[0] == 0
-    for away, there in fireflies.items():
-        have = result(out, 2)[there].max()
-        assert have < .05, "a light switching on %d pixels away keeps the firefly: %g" % (away, have)
+    for where, (rows, columns, _) in fireflies.items():
+        have = result(out, 2)[rows, columns].max()
+        assert have < .05, "a light switching on keeps the firefly %s: %g" % (where, have)
+
+    # but the corner of a lit square moving down is no dot, though it is in one frame only where something covers it in
+    # the next one: the light changes all around it
+    src, out = os.path.join(root, "corner"), os.path.join(root, "corner_out")
+    for n, value in enumerate((0, .5, .6, .7, .7)):
+        a = np.full((H, W), .004, np.float32)
+        if value:
+            a[27 + 3 * n:57 + 3 * n, 50:110] = value
+        if n == 3:
+            a[60:80, 34:54] = .05                                # the dark thing that covers it
+        make(src, n, picture=a)
+    assert run(src, out, "--first", 2, "--last", 2)[0] == 0
+    off = np.abs(result(out, 2)[60:63, 50:54, 0] - .6).max()
+    assert off < .2, "the corner of a moving light was taken for a dot: %g off" % off
 
 
 def unsupported_frames(root):

@@ -114,9 +114,15 @@ its frame (another camera or view layer, frames far off) is refused; one that is
 - Without the Vector pass, fast changing light can leave single spots clearly off, where something moves past what
   lights up, for one.
 - A sharp change of light (about twice as bright or more) is protected from removal, so **a wide flash in one frame
-  stays**, wanted or not, though it may come out softened (all of a picture going from 0.01 to 0.02 for one frame comes
-  out at 0.0146). Next to such a change the dark keeps more of its grain, and something wider than 3 pixels that is in
-  one frame only can stay. A dot right beside such a change (within about 3 pixels) can stay too.
+  can stay**, wanted or not. It may come out softened (all of a picture going from 0.01 to 0.02 for one frame comes out
+  at 0.0146), and it can disappear where the frames beside it cannot see the same surface: at a camera cut, or where
+  something has just moved out of the way. Next to such a change the dark keeps more of its grain, and something wider
+  than 3 pixels that is in one frame only can stay.
+- Some specks near a sharp change of light can stay too: one right beside it (within about 3 pixels), a faint one (0.05
+  on black, say) within about 20 pixels, two within about 3 pixels of each other, or, without the Vector pass, one
+  between two moving things.
+- When the camera moves, something in front that the Depth pass misses (a wire far thinner than a pixel, say) can be
+  taken for a change of light, and specks near it can stay.
 - The light is compared at each pixel and 16 pixels to each side, whatever the size of the picture, so another
   resolution can come out a little differently.
 - With several view layers only the first one with a Depth pass is used.
