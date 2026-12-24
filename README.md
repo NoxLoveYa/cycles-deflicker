@@ -8,7 +8,8 @@ Python script, runs in headless Blender on the graphics card, and needs nothing 
 
 ## What you need
 
-- Blender 5.2 or newer. Tested on 5.3, Windows, RTX 5080 (Vulkan); nothing else has been tried.
+- Blender 5.2 or newer. Tested on 5.3, Windows, on an RTX 5080 and an RTX 5070 Ti laptop (Vulkan); nothing else has been
+  tried.
 - A graphics card with compute shaders. The working textures take about 1.3 GB at 2560×1440 and 2.8 GB at 3840×2160
   (worked out from their sizes; 4K has not been run). The Vector pass adds about 0.3 GB at 2560×1440.
 - Frames as **Multi-Layer EXR** (*Output > Media Type*) with the Combined and Depth passes (*View Layer > Passes >
@@ -112,9 +113,10 @@ its frame (another camera or view layer, frames far off) is refused; one that is
   without `--passes`.
 - Without the Vector pass, fast changing light can leave single spots clearly off, where something moves past what
   lights up, for one.
-- A sharp change of light (about twice as bright or more) is kept as rendered, so **a wide flash in one frame stays**,
-  wanted or not. Next to such a change the dark keeps more of its grain, and something wider than 3 pixels that is in one
-  frame only can stay.
+- A sharp change of light (about twice as bright or more) is protected from removal, so **a wide flash in one frame
+  stays**, wanted or not, though it may come out softened (all of a picture going from 0.01 to 0.02 for one frame comes
+  out at 0.0146). Next to such a change the dark keeps more of its grain, and something wider than 3 pixels that is in
+  one frame only can stay. A dot right beside such a change (within about 3 pixels) can stay too.
 - The light is compared at each pixel and 16 pixels to each side, whatever the size of the picture, so another
   resolution can come out a little differently.
 - With several view layers only the first one with a Depth pass is used.

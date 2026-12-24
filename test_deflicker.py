@@ -368,19 +368,38 @@ def sudden_light(root):
 
 
 def dark_before_light(root):
-    """Black stays black before a faint light comes on: two frames before it too, at the start of the film, and with
-    uneven gaps."""
+    """Black stays black before a faint light comes on: two frames before it too, at the start of the film, with uneven
+    gaps, and in the first frame after a cut, where the frames before are there but have not seen this place (also with
+    the next frame missing)."""
     black, lit = np.zeros((H, W), np.float32), np.full((H, W), .02, np.float32)
-    for name, first, numbers, look in (("two_before", 4, range(9), (2, 3)), ("at_start", 1, range(9), (0,)),
-                                       ("uneven", 4, (0, 1, 3, 4, 6, 7, 8), (3,))):
+    elsewhere = np.eye(4)
+    elsewhere[0, 3] = 6                                                    # far outside what the other frames see
+    for name, first, numbers, look, cut in (
+            ("two_before", 4, range(9), (2, 3), 0), ("at_start", 1, range(9), (0,), 0),
+            ("uneven", 4, (0, 1, 3, 4, 6, 7, 8), (3,), 0), ("after_cut", 5, range(9), (4,), 4),
+            ("after_cut_gap", 6, (0, 1, 2, 3, 4, 6, 7, 8), (4,), 4)):
         src = os.path.join(root, name)
         for n in numbers:
-            make(src, n, picture=lit if n >= first else black)
+            make(src, n, picture=lit if n >= first else black, camera=False)
+            sign(src, n, place=elsewhere if n < cut else None)
         for n in look:
             out = os.path.join(root, "%s_%d" % (name, n))
             assert run(src, out, "--first", n, "--last", n)[0] == 0
             have = result(out, n).max()
             assert have < 1e-4, "%s: the light shows %d frames early: %g" % (name, first - n, have)
+
+
+def tiny_pictures(root):
+    """A picture smaller than the blur around a pixel, down to one pixel, is filtered like any other: no light early,
+    and the light is there when it comes on."""
+    for size in (1, 5):
+        src, out = os.path.join(root, "tiny%d" % size), os.path.join(root, "tiny%d_out" % size)
+        for n in range(9):
+            make(src, n, picture=np.full((size, size), .02 if n >= 4 else 0, np.float32))
+        assert run(src, out, "--first", 2, "--last", 4)[0] == 0
+        early, on = result(out, 2)[..., 0], result(out, 4)[..., 0]
+        assert early.max() < 1e-4, "%dx%d: the light shows 2 frames early: %g" % (size, size, early.max())
+        assert np.abs(on - .02).max() < .003, "%dx%d: the first lit frame is %g" % (size, size, on.min())
 
 
 def pan_into_light(root):
@@ -403,6 +422,26 @@ def pan_into_light(root):
     assert run(src, out, "--first", 4, "--last", 4)[0] == 0
     off = np.abs(result(out, 4)[44:50, 133:139, 0] - .004).max()
     assert off < .02, "the pan was taken for a change of light: %.4f of the patch is left" % off
+
+    # nor does it where the pan takes a still bright strip behind a post in front, which hides it in the frame before
+    src, out = os.path.join(root, "post"), os.path.join(root, "post_out")
+    for n in range(9):
+        j = n - 4
+        post = (x + 40 * j >= 40) & (x + 40 * j < 50)       # half as far as the wall behind it: twice as fast
+        want = np.full((H, W), .004, np.float32)
+        want[:, (x + 20 * j >= 60) & (x + 20 * j < 70)] = .5
+        want[:, post] = .004
+        a = want + noise.normal(0, 1, (H, W)).astype(np.float32) * (.0004 + .01 * want)
+        if n == 4:
+            a[44:50, 84:90] += .5
+        right = np.tile(np.where(post, np.float32(-40), np.float32(-20)), (H, 1))
+        place = np.eye(4)
+        place[0, 3] = 20 * j * 3.0 * 2 / (LENS[0][0] * W)
+        make(src, n, picture=a, depth=np.tile(np.where(post, 1.5, 3.0), (H, 1)), move=(right, right * 0), camera=False)
+        sign(src, n, place=place)
+    assert run(src, out, "--first", 4, "--last", 4)[0] == 0
+    off = np.abs(result(out, 4)[44:50, 84:90, 0] - .004).max()
+    assert off < .02, "something passing behind a post was taken for a change of light: %.4f is left" % off
 
 
 def specks(root):
@@ -1009,16 +1048,19 @@ def bright_light(root):
     assert got[20:22, 4:6].max() < .25, "the firefly is still there"
 
     src, out = os.path.join(root, "beside"), os.path.join(root, "beside_out")
-    for n in range(5):                                           # on black, with a light switching on 17 pixels away
+    fireflies = {17: (slice(20, 22), slice(4, 6)), 5: (slice(36, 38), slice(27, 29))}     # pixels to the light
+    for n in range(5):                                           # on black, with a light switching on
         a = np.zeros((H, W), np.float32)
         if n >= 2:
             a[12:32, 22:34] = .5
         if n == 2:
-            a[20:22, 4:6] = 5
+            for there in fireflies.values():
+                a[there] = 5
         make(src, n, picture=a)
     assert run(src, out, "--first", 2, "--last", 2)[0] == 0
-    have = result(out, 2)[20:22, 4:6].max()
-    assert have < .05, "a light switching on nearby keeps the firefly: %g" % have
+    for away, there in fireflies.items():
+        have = result(out, 2)[there].max()
+        assert have < .05, "a light switching on %d pixels away keeps the firefly: %g" % (away, have)
 
 
 def unsupported_frames(root):
@@ -1200,8 +1242,8 @@ def main():
     root = tempfile.mkdtemp(prefix="deflicker_test_")
     try:
         for check in (picture_quality, existing_results, refusals, same_folder_other_way, numbering, alpha_and_black,
-                      bright_light, sudden_light, dark_before_light, pan_into_light, moving_object, moving_camera,
-                      moving_with_vectors, specks, lost_trail,
+                      bright_light, sudden_light, dark_before_light, tiny_pictures, pan_into_light, moving_object,
+                      moving_camera, moving_with_vectors, specks, lost_trail,
                       other_things,
                       trail_end, inexact_vectors, still_edge, lens_shift, pauses, motion_blur, camera_cut, two_cameras,
                       vector_reports, passes_folder, passes_elsewhere, passes_needed, own_light, follow, follow_passes,

@@ -62,7 +62,8 @@ AGREE = .25           # pixels a vector may differ from what depth and camera sa
 OWN_TRUST = .15, .5
 OWN_LIGHT = .10, .25  # Emission pass: keep the frame's pixel wholly / not at all when the rest of it is below / above this
 # --passes: a pixel of a passes file is off when its depth lies this far (part of it) outside all the depths that its
-# frame has in the block of pixels about there; with more than this share of the pixels off, it shows something else
+# frame has in the block of pixels about there; with more than this share of the pixels off, it shows something else.
+# A frame does not see a point where all it has there is nearer than the point by more than SAME_DEPTH.
 SAME_DEPTH, DEPTH_BLOCK, DEPTH_OFF = .05, 8, .02
 NO_SHADERS = "the compute shaders do not build with this graphics card and Blender"
 
@@ -99,7 +100,15 @@ void main() {
       d = min(d, texelFetch(cur, clamp(p + ivec2(i, j), ivec2(0), size - 1), 0).a);
   vec2 wh = vec2(size), ndc = (vec2(p) + 0.5) / wh * 2.0 - 1.0;
   vec4 q = M * vec4((ndc.x + lens.z) * d / lens.x, (-ndc.y + lens.w) * d / lens.y, -d, 1.0);
-  vec4 seen = cubic(src, vec2(q.x / q.w + 1.0, 1.0 - q.y / q.w) * 0.5 * wh - 0.5, wh);
+  vec2 at = vec2(q.x / q.w + 1.0, 1.0 - q.y / q.w) * 0.5 * wh - 0.5;
+  vec4 seen = cubic(src, at, wh);
+  // Alpha 1: the frame sees the point. .5: it is in its picture, but hidden (the four pixels around it are all clearly
+  // nearer): the filter weighs it by what it shows, the comparison of light leaves it out. 0: outside.
+  float farthest = 0.0;
+  for (int i = 0; i < 4; i++)
+    farthest = max(farthest, texelFetch(src, clamp(ivec2(floor(at)) + ivec2(i & 1, i >> 1), ivec2(0), size - 1), 0).a);
+  // FAR: the sky is cut off there, also where a turned camera has it deeper
+  if (farthest < (1.0 - SAME_DEPTH) * min(q.w, FAR)) seen.a *= 0.5;
   imageStore(dst, ivec3(p, layer), vec4(seen.rgb, q.w > 0.0 ? seen.a : 0.0));
 }
 """
@@ -247,8 +256,9 @@ void main() {
   vec4 sum = vec4(0);
   float all_w = 0.0;
   for (int i = -r; i <= r; i++) {
-    ivec2 q = abs(p + axis * i);                       // mirrored borders
-    q = min(q, 2 * (size - 1) - q);
+    ivec2 period = max(2 * (size - 1), ivec2(1));      // mirrored borders, over and over in a tiny picture
+    ivec2 q = abs(p + axis * i) % period;
+    q = min(q, period - q);
     float g = exp(-0.5 * float(i * i) / (sigma * sigma));
     vec4 v;
     if (kind == 0) v = texelFetch(colour, ivec3(q, layer), 0);
@@ -291,11 +301,46 @@ void around(ivec2 p, ivec2 size, out vec3 lo, out vec3 hi) {   // of the pixels 
     }
 }
 
+// How much the light changes right around p, unblurred, three pixels away: from the frame `side` before to the one
+// `side` after (x), and over the frames up to two away (y). The least of the four sides, as a light next to p changes
+// one side and not the others. A frame counts for a side where it sees all of it; 0 where no side can be told.
+vec2 close_change(ivec2 p, ivec2 size, int side) {
+  vec2 found = vec2(BIG);
+  for (int s = 0; s < 4; s++) {
+    vec3 least = vec3(BIG), most = vec3(-BIG), before = vec3(BIG), after = vec3(BIG);
+    float darkest = BIG;
+    for (int k = REACH - 2; k <= REACH + 2; k++) {
+      if (k == REACH || (present & (1 << k)) == 0) continue;
+      vec3 sum = vec3(0);
+      float pixels = 0.0, sees = 1.0;
+      for (int i = -3; i < 3; i++) {
+        ivec2 r = p + (s == 0 ? ivec2(i, -3) : s == 1 ? ivec2(3, i) : s == 2 ? ivec2(-i, 3) : ivec2(-3, -i));
+        if (any(lessThan(r, ivec2(0))) || any(greaterThanEqual(r, size))) continue;
+        vec4 v = texelFetch(colour, ivec3(r, k), 0);
+        sum += v.rgb;
+        pixels += 1.0;
+        sees = min(sees, v.a);
+      }
+      if (pixels == 0.0 || sees < 1.0) continue;
+      vec3 mean = sum / pixels;
+      least = min(least, mean);
+      most = max(most, mean);
+      darkest = min(darkest, top(mean));
+      if (k == REACH - side) before = mean;
+      if (k == REACH + side) after = mean;
+    }
+    if (darkest < BIG) found.y = min(found.y, top(most - least) / (max(darkest, 0.0) + 0.002));
+    if (before.r < BIG && after.r < BIG)
+      found.x = min(found.x, top(abs(after - before)) / (max(0.0, min(top(before), top(after))) + 0.002));
+  }
+  return found * vec2(lessThan(found, vec2(BIG)));
+}
+
 void main() {
   ivec2 size = imageSize(dst), p = ivec2(gl_GlobalInvocationID.xy) + ivec2(0, row);
   if (any(greaterThanEqual(p, size))) return;
   vec3 c[N], m[N], s[N];       // detail, soft part and scratch space of every frame
-  float g[N], seen[N];         // how far a frame shows the same thing here; whether it sees the point at all
+  float g[N], seen[N];         // how far a frame shows the same thing here; whether the point is in it at all
   for (int k = 0; k < N; k++) {
     g[k] = 0.0;
     seen[k] = 0.0;
@@ -305,8 +350,8 @@ void main() {
     vec4 w = texelFetch(colour, ivec3(p, k), 0);
     c[k] = w.rgb;
     m[k] = texelFetch(low, ivec3(p, k), 0).rgb;
-    g[k] = w.a;
-    seen[k] = w.a;
+    g[k] = ceil(w.a);                                  // in the picture, hidden or not (see WARP)
+    seen[k] = g[k];
   }
   float b = top(m[REACH]);
   float fine_s = max(pa.x + pa.y * b, 1e-6), move_s = max(pb.x + pb.y * b, 1e-6);     // 0 on black with X0 = 0
@@ -321,12 +366,11 @@ void main() {
   // of those two is unlike the other somewhere there (where an edge has moved, one pixel can be dark in both though the
   // light came on all around it), or this frame is unlike both everywhere there (a flash; a dot is too small for that).
   // A frame says nothing about a place it has not seen (outside its picture, hidden): low's alpha is how much it saw.
+  // Where no frame up to two away before (or after) has seen a place, this frame stands for that side.
   float wrong = 0.0, sudden = 0.0;
   // the frames beside this one; where one of them is missing (every second frame rendered), those two further off
   int side = (present & (5 << (REACH - 1))) == (5 << (REACH - 1)) ? 1 : 2;
   int both = (1 << (REACH - side)) | (1 << (REACH + side));
-  // whether there is a frame up to two away before this one and after it; at an end, this frame stands for that side
-  bool ends = (present & (3 << (REACH - 2))) == 0 || (present & (3 << (REACH + 1))) == 0;
   const ivec2 APART[5] = ivec2[5](ivec2(0), ivec2(16, 0), ivec2(-16, 0), ivec2(0, 16), ivec2(0, -16));
   float u = 0.0, here = 0.0, everywhere = BIG, spread = 0.0, spread_here = 0.0;
   int judged = 0;
@@ -336,16 +380,19 @@ void main() {
     // how much the light changes over the frames up to two away
     vec3 least = vec3(BIG), most = vec3(-BIG);
     float darkest = BIG;
+    bool saw_before = false, saw_after = false;
     for (int k = REACH - 2; k <= REACH + 2; k++) {
       if (k == REACH || (present & (1 << k)) == 0) continue;
       vec4 v = texelFetch(low, ivec3(q, k), 0);
       if (v.a < SEEN) continue;
+      saw_before = saw_before || k < REACH;
+      saw_after = saw_after || k > REACH;
       least = min(least, v.rgb);
       most = max(most, v.rgb);
       darkest = min(darkest, top(v.rgb));
     }
     if (i == 0 && darkest < BIG) spread_here = top(most - least) / (max(darkest, 0.0) + 0.002);
-    if (ends && darkest < BIG) {
+    if (!(saw_before && saw_after) && darkest < BIG) {
       least = min(least, own);
       most = max(most, own);
       darkest = min(darkest, top(own));
@@ -364,9 +411,9 @@ void main() {
   if (judged >= 3) u = max(u, everywhere);
   sudden = step_up(u);
   float shrink = max(sudden, step_up(spread));
-  // a change seen only to the sides says nothing about a pixel that stands out from all pixels three away (a dot)
-  float sudden_here = step_up(here), shrink_here = max(sudden_here, step_up(spread_here));
-  if (sudden > sudden_here || shrink > shrink_here) {
+  // A change seen only to the sides, or spilling over from a light next to it, says nothing about a pixel that stands
+  // out from all pixels three away (a dot): for such a pixel the light has to change at those too
+  if (shrink > 0.001) {                                       // less changes nothing that can be seen
     vec3 lo = vec3(BIG), hi = vec3(-BIG), mine = texelFetch(colour, ivec3(p, REACH), 0).rgb;
     for (int j = -3; j <= 3; j++)
       for (int i = -3; i <= 3; i++) {
@@ -376,9 +423,15 @@ void main() {
         lo = min(lo, w);
         hi = max(hi, w);
       }
-    float dot_here = clamp(top(abs(mine - clamp(mine, lo, hi))) / fine_s - 1.0, 0.0, 1.0);
-    sudden = mix(sudden, min(sudden, sudden_here), dot_here);
-    shrink = mix(shrink, min(shrink, shrink_here), dot_here);
+    // a picture of a few pixels has none three away
+    float dot_here = lo.r > hi.r ? 0.0 : clamp(top(abs(mine - clamp(mine, lo, hi))) / fine_s - 1.0, 0.0, 1.0);
+    if (dot_here > 0.0) {
+      vec2 close = close_change(p, size, side);
+      float sudden_here = step_up(min(here, close.x));
+      float shrink_here = max(sudden_here, step_up(min(spread_here, close.y)));
+      sudden = mix(sudden, min(sudden, sudden_here), dot_here);
+      shrink = mix(shrink, min(shrink, shrink_here), dot_here);
+    }
   }
   if (side == 1 && (present & both) == both) {      // only the two direct neighbours can tell that this frame is wrong
     float v = texelFetch(moving, ivec3(p, REACH), 0).r / move_s;
@@ -551,7 +604,8 @@ class Card:
     def build_shaders(self):
         arr, two = "FLOAT_2D_ARRAY", "FLOAT_2D"
         define = "#define REACH %d\n" % REACH
-        self.warp = shader(CUBIC + WARP, [(two, "cur"), (two, "src")], [("RGBA16F", arr, "dst")],
+        self.warp = shader("#define SAME_DEPTH %r\n#define FAR %r\n" % (SAME_DEPTH, FAR_DEPTH) + CUBIC + WARP,
+                           [(two, "cur"), (two, "src")], [("RGBA16F", arr, "dst")],
                            [("MAT4", "M"), ("VEC4", "lens"), ("INT", "layer"), ("INT", "grow")])
         inputs = [(arr, "colour"), (arr, "low"), (two, "one")]
         turns = [("IVEC2", "axis"), ("FLOAT", "sigma"), ("INT", "layer"), ("INT", "kind"), ("INT", "middle")]
