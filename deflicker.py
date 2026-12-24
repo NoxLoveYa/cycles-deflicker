@@ -4,7 +4,7 @@
 
 The frames are MultiLayer EXR files with the Combined and Depth passes, their names ending in the frame number. The
 cameras are read from the open .blend. Without a .blend, every NNNN.exr needs a NNNN.json beside it with its camera:
-{"place": 4x4 camera to world (no scale), "lens": 4x4 projection matrix}, both as lists of rows. Optional: "camera", the
+{"place": 4x4 camera to world (no scale), "lens": 4x4 projection matrix}, both as lists of rows. Optional: "name", the
 name of the camera, which tells a cut from a movement.
 Add --help after the -- for the options.
 
@@ -661,7 +661,7 @@ def leads(frames, vectors, a, b):
     if a not in vectors or b not in vectors:
         return False
     here, there = frames[a][1], frames[b][1]
-    if here.get("camera") != there.get("camera"):  # a cut: Cycles wrote them as if the camera stayed the same one
+    if here.get("name") != there.get("name"):      # a cut: Cycles wrote them as if the camera stayed the same one
         return False
     # all zero is right while everything pauses before a still camera; before a moving one it is motion blur
     return not (vectors[a][1] or vectors[b][1]) or not camera_moved(here, there)
@@ -766,8 +766,8 @@ def read_camera(path):
         camera = {k: np.array(data[k], np.float64) for k in ("place", "lens")}
         if any(v.shape != (4, 4) for v in camera.values()):
             raise ValueError("place and lens must be 4x4")
-        if "camera" in data:
-            camera["camera"] = data["camera"]
+        if "name" in data:
+            camera["name"] = data["name"]
     except KeyError as e:
         raise BadCamera("%s has no %s" % (path, e)) from e
     except (OSError, ValueError, TypeError) as e:
@@ -790,7 +790,7 @@ def scene_camera(scene, n, w, h):
     r = scene.render
     lens = camera.calc_matrix_camera(depsgraph, x=w, y=h, scale_x=r.pixel_aspect_x, scale_y=r.pixel_aspect_y)
     # without the object's scale, which Cycles leaves out too
-    return {"place": np.array(camera.matrix_world.normalized()), "lens": np.array(lens), "camera": camera.name}
+    return {"place": np.array(camera.matrix_world.normalized()), "lens": np.array(lens), "name": camera.name}
 
 
 def check_scene(scene, w, h):

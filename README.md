@@ -64,7 +64,7 @@ give `--first` if the frames arrive out of order.
 
 **Without the .blend** (render queues, other machines), put a camera file beside every frame, `NNNN.json` for `NNNN.exr`:
 `{"place": 4×4 camera-to-world matrix without scale, "lens": 4×4 projection matrix}`, both as lists of rows. If the film
-cuts between cameras and you use the Vector pass, add `"camera"`, the camera's name: without it a cut is taken for a
+cuts between cameras and you use the Vector pass, add `"name"`, the camera's name: without it a cut is taken for a
 movement, and the frames beside it can get worse.
 
 ## Things that move on their own

@@ -74,7 +74,7 @@ def make(folder, n, name="%04d", camera=True, picture=None, **how):
 def sign(folder, n, name="%04d", lens=LENS, place=None, camera=None):
     data = {"place": (np.eye(4) if place is None else place).tolist(), "lens": np.asarray(lens).tolist()}
     if camera:
-        data["camera"] = camera
+        data["name"] = camera
     with open(os.path.join(folder, name % n + ".json"), "w") as f:
         json.dump(data, f)
 
@@ -846,7 +846,7 @@ def scene_cameras(root):
         scene.timeline_markers.new(camera.name, frame=frame).camera = camera
     for n in (1, 5, 10, 15, 3):
         cam = deflicker.scene_camera(scene, n, 320, 180)
-        assert scene.camera == (first if n < 10 else second) and cam["camera"] == scene.camera.name
+        assert scene.camera == (first if n < 10 else second) and cam["name"] == scene.camera.name
         for point in ((0, 0, 0), (1.5, 2, -1), (-2, 1, 1.5)):
             clip = cam["lens"] @ np.linalg.inv(cam["place"]) @ np.array((*point, 1.0))
             got = clip[:2] / clip[3] * .5 + .5
