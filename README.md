@@ -76,7 +76,8 @@ them before rendering:
   to frame, up to where it is hidden or leaves the picture.
 - **Emission** (*Passes > Light > Emission*): pixels that only show their own light (screens, lamps) stay as rendered.
 
-Without them the result is as before. If the frames are already rendered, take the passes from a second, cheap render:
+Without them only the camera is followed. If the frames are already rendered, take the passes from a second, cheap
+render:
 
 1. Same .blend and view layer: turn the two passes on, keep Depth and Multi-Layer EXR, motion blur off, denoising off,
    4 samples.
@@ -109,6 +110,13 @@ its frame (another camera or view layer, frames far off) is refused; one that is
 - It is not for finished video: it needs the depth pass and the cameras.
 - Quick changes of light may soften a little. Around a sudden light a thin line can still show at a moving edge, more
   without `--passes`.
+- Without the Vector pass, fast changing light can leave single spots clearly off, where something moves past what
+  lights up, for one.
+- A sharp change of light (about twice as bright or more) is kept as rendered, so **a wide flash in one frame stays**,
+  wanted or not. Next to such a change the dark keeps more of its grain, and something wider than 3 pixels that is in one
+  frame only can stay.
+- The light is compared at each pixel and 16 pixels to each side, whatever the size of the picture, so another
+  resolution can come out a little differently.
 - With several view layers only the first one with a Depth pass is used.
 - The compositor's result is ignored: the view layer itself is filtered, without what the compositor does.
 - Light above about 50 to 100 passes unfiltered. Negative values become 0.
@@ -120,7 +128,7 @@ its frame (another camera or view layer, frames far off) is refused; one that is
 1. Each frame is looked at with up to four frames on each side, moved to its camera by their depth and camera; where
    something moves on its own, by the Vector pass, step by step.
 2. A frame that shows something else around a point, or is lit clearly unlike it, counts little or not at all there.
-3. The soft part of the picture follows a smooth curve over time, so changing light neither lags nor flattens.
+3. The soft part of the picture follows a smooth curve over time, which keeps pace with light that changes gradually.
 4. The fine part (edges, texture, grain) is a mean of the frames that agree, so a dot in one frame does not count.
 5. All of it is done in compute shaders.
 
