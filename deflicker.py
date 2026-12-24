@@ -20,6 +20,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
@@ -53,6 +54,7 @@ NEAR = 3                # radius (pixels) over which the nearest depth is used t
 FAR_DEPTH = 1e6       # depth is cut off here (the sky has a depth of 1e10)
 READERS, WRITERS = 3, 2       # threads for reading ahead and writing
 PATIENCE = 60         # with --follow: seconds an unreadable file must stay unchanged before it is given up
+AGAIN = 5             # with --redo: seconds before a frame that did not load is tried once more
 AGREE = .25           # pixels a vector may differ from what depth and camera say before the thing counts as moving
 OWN_LIGHT = .10, .25  # Emission pass: keep the frame's pixel wholly / not at all when the rest of it is below / above this
 
@@ -278,7 +280,7 @@ void main() {
     seen[k] = w.a;
   }
   float b = top(m[REACH]);
-  float fine_s = pa.x + pa.y * b, move_s = pb.x + pb.y * b;
+  float fine_s = max(pa.x + pa.y * b, 1e-6), move_s = max(pb.x + pb.y * b, 1e-6);     // 0 on black with X0 = 0
   for (int k = 0; k < N; k++) {
     if (k == REACH || g[k] == 0.0) continue;
     float v = texelFetch(moving, ivec3(p, k), 0).r / move_s;
@@ -297,7 +299,7 @@ void main() {
   }
 
   // frames lit unlike this one count less: where light changes fast, the window closes by itself
-  float like_s = pc.x + pc.y * b, lim_s = pc.z + pc.w * b;
+  float like_s = max(pc.x + pc.y * b, 1e-6), lim_s = max(pc.z + pc.w * b, 1e-6);
   for (int k = 0; k < N; k++) {
     if (k == REACH || g[k] == 0.0) continue;
     float v = top(abs(m[k] - m[REACH])) / like_s;
@@ -364,7 +366,12 @@ void main() {
     result = mix(result, clamp(own, lo, hi), alone);
   }
   result = max(result, vec3(0));
+  // squeezed light near 1 has too few steps in half float: very bright light is taken from the frame itself
+  vec3 mine = texelFetch(raw, p, 0).rgb;
+  float bright = smoothstep(0.98, 0.99, min(top(result), top(mine)));
   result /= 1.0 - min(top(result), 0.9999);
+  if (bright > 0.0) result = mix(result, mine / max(1.0 - top(mine), 1e-7), bright);
+  result = min(result, vec3(65504.0));                          // the most a half float holds
   imageStore(dst, p, vec4(result, count));
 }
 """
@@ -372,6 +379,10 @@ void main() {
 
 class Problem(Exception):
     """Something the user can put right: shown without a traceback."""
+
+
+class BadCamera(ValueError):
+    """The camera .json is at fault, not the frame: --redo leaves both alone."""
 
 
 class BadPasses(Exception):
@@ -443,7 +454,8 @@ class Card:
                        for f in formats}
         self.down = {f: shader("#define STORE(v) imageStore(dst, ivec3(p, layer), v)\n" + BLUR, inputs,
                                [(f, arr, "dst")], turns) for f in formats}
-        self.combine = shader(define + COMBINE, [(arr, "colour"), (arr, "low"), (arr, "moving")], [("RGBA32F", two, "dst")],
+        self.combine = shader(define + COMBINE, [(arr, "colour"), (arr, "low"), (arr, "moving"), (two, "raw")],
+                              [("RGBA32F", two, "dst")],
                               [("VEC2", "pa"), ("VEC4", "pb"), ("VEC4", "pc"), ("FLOAT", "span"), ("INT", "present"), ("INT", "row")])
         self.tickle = shader("void main() { imageStore(dst, ivec2(gl_GlobalInvocationID.xy), vec4(0)); }", [],
                              [("RGBA32F", two, "dst")])
@@ -563,6 +575,7 @@ class Card:
             sh.uniform_sampler("colour", self.colour)
             sh.uniform_sampler("low", self.low)
             sh.uniform_sampler("moving", self.moving)
+            sh.uniform_sampler("raw", frames[0][0])
             sh.image("dst", self.out)
             sh.uniform_float("pa", (p["fine0"], p["fine1"]))
             sh.uniform_float("pb", (p["move0"], p["move1"], p["ridge"], p["relit"]))
@@ -576,18 +589,25 @@ class Card:
 
 
 def start_gpu():
+    if not hasattr(gpu, "init"):
+        raise Problem("needs Blender 5.2 or newer (tested on 5.3)")
     try:
         gpu.init()
-    except Exception as e:          # an old Blender has no gpu.init; a machine without a usable card raises in it
+    except Exception as e:          # a machine without a usable card raises here
         raise Problem("no graphics card with compute shaders that this Blender can use: %s" % e) from e
+
+
+def split(source):
+    """(folder, name pattern) of the frames argument. A folder that is there counts as one, whatever its name."""
+    folder, name = os.path.split(source)
+    if os.path.isdir(source) or not any(c in name for c in "#*?"):
+        return source or ".", "*"
+    return folder or ".", name
 
 
 def scan(source):
     """{frame number: path} of the .exr files of a folder, or of a pattern (# for the digits, or * and ?)."""
-    folder, name = os.path.split(source)
-    if not any(c in name for c in "#*?"):
-        folder, name = source, "*"
-    folder = folder or "."
+    folder, name = split(source)
     if not os.path.isdir(folder):
         return {}
     if "#" in name:
@@ -600,6 +620,8 @@ def scan(source):
         found = re.fullmatch(pattern, file, re.IGNORECASE)
         if not found or not file.lower().endswith(".exr") or ("#" not in name and not fnmatch.fnmatch(file, name)):
             continue
+        if file[:found.start("number")] == "-":
+            raise Problem("negative frame numbers are not supported: %s in %s" % (file, folder))
         n = int(found["number"])
         sequences[file[:found.start("number")], file[found.end("number"):]] = file
         if n in frames:
@@ -624,8 +646,17 @@ def stamp(path, passes=None):
 
 
 def inside(path, folder):
-    path, folder = (os.path.normcase(os.path.realpath(p)) for p in (path, folder))
-    return path == folder or path.startswith(os.path.join(folder, ""))
+    """Whether path is the folder or lies in it, also when reached another way (a share, a mapped drive)."""
+    path, folder = os.path.realpath(path), os.path.realpath(folder)
+    if os.path.normcase(os.path.join(path, "")).startswith(os.path.normcase(os.path.join(folder, ""))):
+        return True
+    while True:
+        if os.path.exists(path) and os.path.isdir(folder) and os.path.samefile(path, folder):
+            return True
+        parent = os.path.dirname(path)
+        if parent == path:
+            return False
+        path = parent
 
 
 def ranges(numbers):
@@ -636,6 +667,11 @@ def ranges(numbers):
             runs[-1][1] = n
         else:
             runs.append([n, n])
+    return spans(runs)
+
+
+def spans(runs):
+    """[(1, 3), (7, 7)] -> "1-3, 7"."""
     return ", ".join(str(a) if a == b else "%d-%d" % (a, b) for a, b in runs) or "none"
 
 
@@ -645,10 +681,16 @@ def say(text):
 
 def read_camera(path):
     """{"place": camera to world, "lens": projection}, both 4x4."""
-    with open(path) as f:
-        camera = {k: np.array(v, np.float64) for k, v in json.load(f).items()}
-    if any(camera[k].shape != (4, 4) for k in ("place", "lens")):
-        raise ValueError("%s: place and lens must be 4x4" % path)
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        camera = {k: np.array(data[k], np.float64) for k in ("place", "lens")}
+        if any(v.shape != (4, 4) for v in camera.values()):
+            raise ValueError("place and lens must be 4x4")
+    except KeyError as e:
+        raise BadCamera("%s has no %s" % (path, e)) from e
+    except (OSError, ValueError, TypeError) as e:
+        raise BadCamera("%s: %s" % (path, e)) from e
     if camera["lens"][3, 3] != 0:
         raise Problem("%s: only perspective cameras are supported, not orthographic ones" % path)
     return camera
@@ -672,6 +714,8 @@ def scene_camera(scene, n, w, h):
 
 def check_scene(scene, w, h):
     r = scene.render
+    if r.use_multiview:
+        raise Problem("the .blend renders stereo (multi-view), which is not supported")
     if r.use_border and r.use_crop_to_border:
         raise Problem("the .blend crops to a render region, which is not supported")
     wide, high = r.resolution_x * r.resolution_percentage // 100, r.resolution_y * r.resolution_percentage // 100
@@ -682,7 +726,8 @@ def check_scene(scene, w, h):
 
 def read_layers(path):
     """Channels of the first view layer with colour and depth ("Combined.R", "Depth.Z", and "Vector.X", "Emission.R"
-    if rendered) -> (h, w) float32, and the header entries to copy into the result."""
+    if rendered) -> (h, w) float32, the header entries to copy into the result, and what to say about the other layers
+    of the file ("" if none)."""
     f = oiio.ImageInput.open(path)
     if not f:
         raise OSError(oiio.geterror())
@@ -690,8 +735,15 @@ def read_layers(path):
     try:
         while f.seek_subimage(part, 0):
             spec = f.spec()
+            stereo = Problem("%s: stereo (multi-view) frames are not supported" % path)
+            if spec.getattribute("view"):
+                raise stereo
             names = [name.rsplit(".", 2) for name in spec.channelnames]         # view layer, pass, channel
             if any(len(k) > 1 and k[-2] in ("Combined", "Depth", "Vector", "Emission", "Emit") for k in names):
+                if ((spec.x, spec.y, spec.width, spec.height) !=
+                        (spec.full_x, spec.full_y, spec.full_width, spec.full_height)):
+                    raise Problem("%s is cropped (its data window is not the whole picture), which is not supported" %
+                                  path)
                 px = f.read_image(part, 0, 0, spec.nchannels, "float")
                 if px is None or f.has_error:
                     raise OSError(f.geterror())
@@ -699,17 +751,21 @@ def read_layers(path):
                                     if a.name in ("chromaticities", "colorInteropID", "PixelAspectRatio")]
                 for i, k in enumerate(names):
                     layer = layers.setdefault(k[0] if len(k) > 2 else "", {})
+                    if ".".join(k[-2:]) in layer:
+                        raise stereo
                     layer[".".join(k[-2:])] = px[..., i]
             part += 1
     finally:
         f.close()
-    colour = [c for c in layers.values() if all("Combined." + x in c for x in "RGB")]
+    colour = [name for name, c in layers.items() if all("Combined." + x in c for x in "RGB")]
     if not colour:
-        raise Problem("%s has no Combined pass: render to OpenEXR MultiLayer (Output > File Format)" % path)
-    both = [c for c in colour if "Depth.Z" in c]
+        raise Problem("%s has no Combined pass: render with Output > Media Type > Multi-Layer EXR" % path)
+    both = [name for name in colour if "Depth.Z" in layers[name]]
     if not both:
-        raise Problem("%s has no Depth pass: turn on View Layer > Passes > Data > Z and render the frames again" % path)
-    return both[0], header
+        raise Problem("%s has no Depth pass: turn on View Layer > Passes > Data > Depth (Z in older versions) and "
+                      "render the frames again" % path)
+    others = ", ".join(sorted(set(layers) - {both[0]}))
+    return layers[both[0]], header, others and "using view layer %s; ignored: %s" % (both[0], others)
 
 
 def vectors(found):
@@ -736,14 +792,28 @@ def own_light(found, colour):
     keep = np.clip((OWN_LIGHT[1] - rest) / (OWN_LIGHT[1] - OWN_LIGHT[0]), 0, 1)
     keep[~(glow.max(-1) > .01)] = 0                                     # black, or not a number
     where = np.flatnonzero(keep)
-    return (where, keep.reshape(-1)[where, None], colour.reshape(-1, 3)[where]) if where.size else None
+    return (where, keep.reshape(-1)[where, None], np.minimum(colour.reshape(-1, 3)[where], 65504)) if where.size else None
 
 
 def load(path, with_camera, redo, passes=None):
+    """read_frame, and with --redo once more after a failure: what deletes a camera file must not be a short one (a
+    network drive, say)."""
+    try:
+        return read_frame(path, with_camera, redo, passes)
+    except (Problem, MemoryError, BadCamera):
+        raise
+    except Exception:
+        if not redo:
+            raise
+        time.sleep(AGAIN)
+        return read_frame(path, with_camera, redo, passes)
+
+
+def read_frame(path, with_camera, redo, passes=None):
     """What the card needs of a frame: (h, w, 4) squeezed light and depth; then its alpha (or None), its camera (None
-    if it comes from the .blend), header entries, its vectors and its own light (see there; None without the pass).
-    passes: folder to take those two from. Raises for a damaged frame."""
-    found, header = read_layers(path)
+    if it comes from the .blend), header entries, the note of read_layers, its vectors and its own light (see there;
+    None without the pass). passes: folder to take those two from. Raises for a damaged frame."""
+    found, header, note = read_layers(path)
     camera = read_camera(sidecar(path)) if with_camera else None
     z = found["Depth.Z"]
     out = np.empty((*z.shape, 4), np.float32)
@@ -771,9 +841,9 @@ def load(path, with_camera, redo, passes=None):
         found_in = found
     motion, glow = vectors(found_in), own_light(found_in, light)
     light /= 1 + np.maximum(np.maximum(out[..., 0:1], out[..., 1:2]), out[..., 2:3])
-    np.minimum(z, FAR_DEPTH, out=out[..., 3])
+    out[..., 3] = np.where(z > 0, np.minimum(z, FAR_DEPTH), FAR_DEPTH)        # no depth counts as far away
     alpha = found["Combined.A"].copy() if "Combined.A" in found else None
-    return out, alpha, camera, header, motion, glow
+    return out, alpha, camera, header, note, motion, glow
 
 
 def write(path, a, header):
@@ -781,16 +851,34 @@ def write(path, a, header):
     spec.attribute("compression", "piz")
     for name, kind, value in header:
         spec.attribute(name, kind, value)
-    tmp = path + ".part"
+    tmp = "%s.%d-%d.part" % (path, os.getpid(), threading.get_ident())     # two runs at once must not share it
     f = oiio.ImageOutput.create(path)
-    if not f or not f.open(tmp, spec):
-        raise Problem("cannot write %s: %s" % (path, f.geterror() if f else oiio.geterror()))
-    ok = f.write_image(np.ascontiguousarray(a))
-    error = f.geterror()
-    if not (f.close() and ok):
-        os.remove(tmp)
-        raise Problem("cannot write %s: %s" % (path, error))
-    os.replace(tmp, path)                                             # a file that is there is whole
+    try:
+        if not f or not f.open(tmp, spec):
+            raise Problem("cannot write %s: %s" % (path, f.geterror() if f else oiio.geterror()))
+        ok = f.write_image(np.ascontiguousarray(a))
+        error = f.geterror()
+        if not (f.close() and ok):
+            raise Problem("cannot write %s: %s" % (path, error or f.geterror()))
+        try:
+            os.replace(tmp, path)                                     # a file that is there is whole
+        except OSError as e:
+            raise Problem("cannot replace %s: is it open in another program? (%s)" % (path, e)) from e
+    finally:
+        if os.path.exists(tmp):                                       # something failed
+            f.close()
+            os.remove(tmp)
+
+
+def setting(text, least=0.0):
+    value = float(text)
+    if not least <= value < float("inf"):                             # also refuses nan
+        raise argparse.ArgumentTypeError("must be a number of %g or more, not %s" % (least, text))
+    return value
+
+
+def radius(text):
+    return setting(text, .01)                                         # a blur of no size divides by zero
 
 
 def arguments(argv):
@@ -810,8 +898,13 @@ def arguments(argv):
                    help="for render queues, camera .json only: DELETE the .json of a damaged or black frame")
     tune = p.add_argument_group("filter settings (see SETTINGS in the script)")
     for name, value in SETTINGS.items():
-        tune.add_argument("--" + name, type=float, default=value, metavar="X", help="default %g" % value)
-    return p.parse_args(argv)
+        kind = radius if name in ("soft", "span") else setting
+        tune.add_argument("--" + name, type=kind, default=value, metavar="X", help="default %g" % value)
+    a = p.parse_args(argv)
+    for name in ("fine", "move", "like", "limit"):
+        if not getattr(a, name + "0") + getattr(a, name + "1") > 0:
+            p.error("--%s0 and --%s1 cannot both be 0" % (name, name))
+    return a
 
 
 def main(argv):
@@ -819,8 +912,7 @@ def main(argv):
     a = arguments(argv)
     follow = a.follow is not None
     from_scene = bool(bpy.data.filepath)
-    pattern = any(c in os.path.basename(a.frames) for c in "#*?")
-    folder = (os.path.dirname(a.frames) if pattern else a.frames) or "."
+    folder = split(a.frames)[0]
     if from_scene and a.redo:
         raise Problem("--redo works only with camera .json files: run without a .blend")
     if not follow and not os.path.isdir(folder):
@@ -833,14 +925,17 @@ def main(argv):
         raise Problem("no such folder: %s" % a.passes)
 
     def passed(path):
-        return not a.passes or os.path.exists(os.path.join(a.passes, os.path.basename(path)))
+        if not a.passes:
+            return True
+        other = os.path.join(a.passes, os.path.basename(path))
+        return os.path.exists(other) and os.path.getsize(other) > 0
 
     def find():
         """The frames that are there: with camera files, one is there when its .json is. Following with --passes,
         its passes file has to be there too."""
         files = scan(a.frames)
-        if follow:
-            files = {n: p for n, p in files.items() if passed(p)}
+        if follow:                              # an empty file is a renderer's placeholder, not a frame yet
+            files = {n: p for n, p in files.items() if os.path.exists(p) and os.path.getsize(p) and passed(p)}
         return files if from_scene else {n: p for n, p in files.items() if os.path.exists(sidecar(p))}
 
     paths = find()
@@ -867,10 +962,11 @@ def main(argv):
         if len(paths) < len(files):
             say("frames without a camera .json, taken as not rendered: %s" % ranges(set(files) - set(paths)))
         start, end = min(paths), max(paths)
-        gaps = set(range(start, end + 1)) - set(paths)
+        have = sorted(paths)
+        gaps = [(low + 1, high - 1) for low, high in zip(have, have[1:]) if high > low + 1]
         if gaps:
             say("gap: frames %s are not there. The frames beside a gap are made from fewer neighbours; once it is "
-                "rendered, run again with --overwrite" % ranges(gaps))
+                "rendered, run again with --overwrite" % spans(gaps))
         wanted = [n for n in sorted(paths)
                   if (a.first is None or n >= a.first) and (a.last is None or n <= a.last)]
     if not len(wanted):
@@ -902,8 +998,13 @@ def main(argv):
 
     settings = {k: getattr(a, k) for k in SETTINGS}
     card, textures, loading = None, {}, {}
-    used = set()                                                        # the optional passes that were reported
-    damaged, left, written, times = {}, [], 0, []       # damaged: frame -> (stamp of the files, when first unreadable)
+    damaged, left, written, times = {}, [], 0, []       # damaged: frame -> (stamp of the files, unreadable since)
+    said = set()
+
+    def once(text):
+        if text and text not in said:
+            said.add(text)
+            say(text)
 
     def unchanged(m):
         return m in damaged and damaged[m][0] == stamp(paths[m], a.passes)
@@ -928,7 +1029,9 @@ def main(argv):
                 # read ahead: the neighbours of this frame and of the next two
                 for m in sorted({m for k in todo[i:i + 3] for m in need(k)}):
                     if m in paths and m not in textures and m not in loading and not unchanged(m):
-                        loading[m] = paths[m], readers.submit(load, paths[m], not from_scene, a.redo, a.passes)
+                        # the stamp from before the read: a file finished during it counts as changed
+                        loading[m] = (paths[m], stamp(paths[m], a.passes),
+                                      readers.submit(load, paths[m], not from_scene, a.redo, a.passes))
                 missing = []
                 for m in need(n):
                     if m in textures:
@@ -936,20 +1039,22 @@ def main(argv):
                     if m not in loading:
                         missing.append(m)
                         continue
-                    path, reading = loading.pop(m)
+                    path, at, reading = loading.pop(m)
                     try:
-                        pixels, alpha, camera, header, motion, glow = reading.result()
+                        pixels, alpha, camera, header, note, motion, glow = reading.result()
                     except (Problem, MemoryError):
                         raise
                     except Exception as e:
                         say("damaged frame %d: %s" % (m, e))
-                        damaged[m] = stamp(path, a.passes), damaged.get(m, (0, time.time()))[1]
-                        if a.redo and not isinstance(e, BadPasses) and os.path.exists(sidecar(path)):
+                        before = damaged.get(m)
+                        damaged[m] = at, before[1] if before and before[0] == at else time.time()
+                        if a.redo and not isinstance(e, (BadCamera, BadPasses)) and os.path.exists(sidecar(path)):
                             os.remove(sidecar(path))
                             say("removed %s, to have the frame rendered again" % sidecar(path))
                         missing.append(m)
                         continue
                     damaged.pop(m, None)
+                    once(note)
                     h, w = pixels.shape[:2]
                     if card is None:
                         if from_scene:
@@ -959,13 +1064,15 @@ def main(argv):
                         raise Problem("the frame size changes: frame %d is %dx%d, others are %dx%d" % (m, w, h, *card.size))
                     if from_scene:
                         camera = scene_camera(scene, m, w, h)
+                        if bpy.app.autoexec_fail:
+                            once("warning: Blender did not run a Python script of the .blend (%s): if this moves the "
+                                 "camera, run again with -y" % bpy.app.autoexec_fail_message)
                     for name, there in (("Vector", motion), ("Emission", glow)):
-                        if there is not None and name not in used:
-                            used.add(name)
-                            say("using the %s pass" % name)
+                        if there is not None:
+                            once("using the %s pass" % name)
                     if motion is not None:
                         motion = card.upload(motion, "RGBA16F")
-                    textures[m] = card.upload(pixels), camera, alpha, header, os.path.basename(path), motion, glow
+                    textures[m] = card.upload(pixels), camera, alpha, header, path, motion, glow
                 if not missing or not follow or any(hopeless(m) for m in missing):
                     break
                 if time.time() - told > 60:
@@ -979,9 +1086,13 @@ def main(argv):
             if missing:
                 left.append(n)
                 continue
+            _, _, alpha, header, path, _, glow = textures[n]
+            target = os.path.join(a.output, os.path.basename(path))
+            sources = [path] + ([os.path.join(a.passes, os.path.basename(path))] if a.passes else [])
+            if os.path.exists(target) and any(os.path.samefile(target, s) for s in sources):
+                raise Problem("%s is one of the frames under another path: give another output folder" % target)
             frame = card.filter({m - n: textures[m][:2] for m in need(n)}, settings,
                                 {m - n: textures[m][5] for m in need(n) if textures[m][5] is not None})
-            _, _, alpha, header, name, _, glow = textures[n]
             if glow is not None:
                 where, keep, own = glow
                 flat = frame.reshape(-1, 3)
@@ -990,7 +1101,7 @@ def main(argv):
                 frame = np.dstack([frame, alpha])
             while len(writing) > 3:
                 writing.pop(0).result()
-            writing.append(writers.submit(write, os.path.join(a.output, name), frame, header))
+            writing.append(writers.submit(write, target, frame, header))
             written += 1
             now = time.time()
             times.append(now - clock - waited)
