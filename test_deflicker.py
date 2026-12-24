@@ -35,13 +35,19 @@ def clean(n):
     return a
 
 
-def save(path, a, depth=True, alpha=None):
-    """A grey MultiLayer-style EXR."""
+def save(path, a, depth=True, alpha=None, move=None, emission=None):
+    """A grey MultiLayer-style EXR. depth: True (3 everywhere) or an array. move: (pixels right, pixels down) a frame of
+    every pixel, two arrays, written as Blender's Vector pass."""
     channels = {"V.Combined.R": a, "V.Combined.G": a, "V.Combined.B": a}
     if alpha is not None:
         channels["V.Combined.A"] = alpha
-    if depth:
-        channels["V.Depth.Z"] = np.full_like(a, 3.0)
+    if depth is not False:
+        channels["V.Depth.Z"] = np.full_like(a, 3.0) if depth is True else depth
+    if move is not None:
+        right, down = move                     # X, Y: before minus here, Z, W: here minus next; both with y up
+        channels.update({"V.Vector.X": -right, "V.Vector.Y": down, "V.Vector.Z": -right, "V.Vector.W": down})
+    if emission is not None:
+        channels.update({"V.Emission." + c: emission for c in "RGB"})
     spec = oiio.ImageSpec(a.shape[1], a.shape[0], len(channels), "half")
     spec.channelnames = tuple(channels)
     f = oiio.ImageOutput.create(path)
@@ -225,6 +231,165 @@ def moving_object(root):
     assert off[30:70, 58:88].mean() < .06 and off.max() < .2, "a moving object changed: %.3f" % off.max()
 
 
+def mover(n, noise, size=(40, 30), at=(30, 8), speed=(12, 0)):
+    """A textured thing in front of a grainy background, `speed` pixels a frame: (picture, clean, depth, move, mask)."""
+    want = np.full((H, W), .15, np.float32)
+    x, y = at[0] + speed[0] * n, at[1] + speed[1] * n
+    mask = np.zeros((H, W), bool)
+    mask[max(y, 0):y + size[0], max(x, 0):x + size[1]] = True
+    yy, xx = np.mgrid[:H, :W]
+    want[mask] = np.where(((xx - x) // 5 + (yy - y) // 5) % 2 == 0, .75, .45)[mask]
+    move = tuple(np.where(mask, np.float32(v), np.float32(0)) for v in speed)
+    return (want + noise.normal(0, .006, (H, W))).astype(np.float32), want, np.where(mask, 2.0, 3.0), move, mask
+
+
+def filtered(root, name, frames, n=4):
+    """Frames (keywords of save, picture included) through the filter; frame n of the result."""
+    src, out = os.path.join(root, name), os.path.join(root, name + "_out")
+    for i, frame in enumerate(frames):
+        make(src, i, **frame)
+    assert run(src, out, "--first", n, "--last", n)[0] == 0
+    return result(out, n)[..., 0]
+
+
+def moving_with_vectors(root):
+    """With the Vector pass a moving thing keeps its texture and edges, and still loses grain."""
+    noise = np.random.default_rng(2)
+    made = [mover(n, noise, speed=(9, 1)) for n in range(9)]
+    frames = [dict(picture=a, depth=d, move=v) for a, _, d, v, _ in made]
+    got = filtered(root, "vectors", frames)
+    picture, want, _, _, mask = made[4]
+    off = np.abs(got - want)
+    assert off.max() < .05, "a moving thing changed: %.3f" % off.max()
+    assert off[mask].mean() < .7 * np.abs(picture - want)[mask].mean(), "a moving thing kept its grain"
+    without = filtered(root, "vectorless", [dict(picture=a, depth=d) for a, _, d, _, _ in made])
+    assert np.abs(without - want)[mask].mean() > 2 * off[mask].mean(), "the vectors make no difference"
+
+
+def specks(root):
+    """A small speck that moves survives with vectors; a dot in one frame only still goes."""
+    noise = np.random.default_rng(3)
+    frames = []
+    for n in range(9):
+        a, _, d, v, _ = mover(n, noise, size=(2, 2), at=(20, 10), speed=(13, 7))
+        if n == 4:
+            a[70:72, 30:32] = 2.0
+        frames.append(dict(picture=a, depth=d, move=v))
+    got = filtered(root, "specks", frames)
+    assert got[38:40, 72:74].min() > .4, "the moving speck is gone: %.2f" % got[38:40, 72:74].min()
+    assert got[70:72, 30:32].max() < .25, "the dot is still there"
+
+
+def lost_trail(root):
+    """Something passes in front: the frames where a moving thing is hidden leave no trace of what hides it."""
+    noise = np.random.default_rng(4)
+    frames, wants = [], []
+    for n in range(9):
+        a, want, d, (right, down), _ = mover(n, noise, speed=(9, 0))
+        bar = np.zeros((H, W), bool)
+        bar[:, 104:112] = True                                       # stands still, nearer than the thing
+        a[bar], want[bar], d[bar], right[bar] = .05, .05, 1.0, 0
+        frames.append(dict(picture=a, depth=d, move=(right, down)))
+        wants.append(want)
+    for n in (3, 4, 5):
+        off = np.abs(filtered(root, "lost%d" % n, frames, n) - wants[n])
+        assert off.max() < .09 and off.mean() < .006, "frame %d, a trace of the thing in front: %.3f" % (n, off.max())
+
+
+def camera_cut(root):
+    """Vectors that lead into another shot bring nothing of it along."""
+    noise = np.random.default_rng(5)
+    made = [mover(n, noise, speed=(6, 0)) if n < 4 else mover(n, noise, at=(90, 40), speed=(-6, 2)) for n in range(9)]
+    for i in range(4):
+        made[i][0][...] += .3                                        # the first shot is brighter
+    frames = [dict(picture=a, depth=d, move=v) for a, _, d, v, _ in made]
+    for n in (4, 5):
+        off = np.abs(filtered(root, "cut%d" % n, frames, n) - made[n][1])
+        assert off.max() < .09 and off.mean() < .006, "frame %d, the other shot shows through: %.3f" % (n, off.max())
+
+
+def passes_folder(root):
+    """--passes reads the vectors from files of their own, to the same result; vectors that are all zero change
+    nothing."""
+    noise = np.random.default_rng(6)
+    made = [mover(n, noise, speed=(9, 1)) for n in range(9)]
+    both, bare, passes, still = (os.path.join(root, "p_" + k) for k in ("both", "bare", "passes", "still"))
+    for n, (a, _, d, v, _) in enumerate(made):
+        make(both, n, picture=a, depth=d, move=v)
+        make(bare, n, picture=a, depth=d)
+        make(passes, n, picture=a, depth=d, move=v, camera=False)
+        make(still, n, picture=a, depth=d, move=(v[0] * 0, v[1] * 0))
+    got = {}
+    for key, src, extra in (("both", both, []), ("bare", bare, []), ("given", bare, ["--passes", passes]),
+                            ("still", still, [])):
+        out = os.path.join(root, "p_out_" + key)
+        assert run(src, out, "--first", 4, "--last", 4, *extra)[0] == 0
+        got[key] = result(out, 4)
+    assert np.abs(got["given"] - got["both"]).max() < 2e-4, "--passes differs from the passes in the frames"
+    assert np.abs(got["still"] - got["bare"]).max() < 2e-4, "empty vectors changed the result"
+    assert np.abs(got["both"] - got["bare"]).max() > .1
+    never = os.path.join(root, "p_never")
+    refused("--passes folder", bare, passes, "--passes", passes)
+    refused("no such folder", bare, never, "--passes", os.path.join(root, "nothing"))
+    os.remove(os.path.join(passes, "0006.exr"))
+    refused("frames 6", bare, never, "--passes", passes)
+    make(passes, 6, picture=made[6][0], camera=False)                # no Vector, no Emission
+    refused("neither", bare, never, "--passes", passes)
+    with open(os.path.join(passes, "0006.exr"), "r+b") as f:
+        f.truncate(100)
+    code, said = run(bare, os.path.join(root, "p_broken"), "--passes", passes, "--redo")
+    assert code == 1 and "damaged frame 6" in said and os.path.exists(os.path.join(bare, "0006.json")), \
+        "a damaged passes file must not have its frame rendered again"
+
+
+def own_light(root):
+    """A screen that shows a new picture every frame stays as rendered where the Emission pass is all there is."""
+    noise = np.random.default_rng(7)
+    frames = []
+    for n in range(9):
+        a = (.15 + noise.normal(0, .006, (H, W))).astype(np.float32)
+        glow = np.zeros((H, W), np.float32)
+        glow[20:60, 40:100] = .5 + .04 * noise.integers(-1, 2, (40, 60))        # changes by less than grain does
+        a[20:60, 40:100] = glow[20:60, 40:100]
+        frames.append(dict(picture=a, emission=glow))
+    got = filtered(root, "screen", frames)
+    assert np.abs(got - frames[4]["picture"])[20:60, 40:100].max() < .002, "the screen was filtered"
+    assert np.abs(got - .15)[70:, :].std() < .004, "grain left beside the screen"
+
+
+def vector_convention(root):
+    """The sign, order, unit and orientation of the Vector pass of this Blender, from a render."""
+    scene = bpy.context.scene                                  # the last test: it may clear it
+    for o in list(scene.collection.all_objects):
+        bpy.data.objects.remove(o)
+    scene.render.engine = "CYCLES"
+    scene.cycles.samples, scene.cycles.use_denoising = 1, False
+    scene.render.resolution_x, scene.render.resolution_y, scene.render.resolution_percentage = 128, 72, 100
+    scene.render.pixel_aspect_x = 1.0
+    scene.view_layers[0].use_pass_z = scene.view_layers[0].use_pass_vector = True
+    camera = bpy.data.objects.new("v_camera", bpy.data.cameras.new("v_camera"))
+    camera.data.lens = camera.data.sensor_width = 36                  # a focal length of 128 pixels
+    mesh = bpy.data.meshes.new("v_square")
+    mesh.from_pydata([(-1, -1, -5), (1, -1, -5), (1, 1, -5), (-1, 1, -5)], [], [(0, 1, 2, 3)])
+    square = bpy.data.objects.new("v_square", mesh)
+    for o in (camera, square):
+        scene.collection.objects.link(o)
+    scene.camera = camera
+    for frame, at in ((1, (-.125, -.0625, 0)), (2, (0, 0, 0)), (3, (.25, .125, 0))):     # right and up
+        square.location = at
+        square.keyframe_insert("location", frame=frame)
+    if hasattr(scene.render.image_settings, "media_type"):
+        scene.render.image_settings.media_type = "MULTI_LAYER_IMAGE"
+    scene.render.image_settings.file_format = "OPEN_EXR_MULTILAYER"
+    scene.frame_set(2)
+    scene.render.filepath = os.path.join(root, "vector.exr")
+    bpy.ops.render.render(write_still=True)
+    got = deflicker.vectors(deflicker.read_layers(scene.render.filepath)[0])
+    want = (-3.2, 1.6, 6.4, -3.2)                        # where it was and where it will be, x right, y down
+    assert np.abs(got[36, 64] - want).max() < .01, "the Vector pass reads %s, not %s" % (got[36, 64], want)
+    assert np.abs(got[4, 4]).max() == 0
+
+
 def follow(root):
     """--follow waits for a frame that comes later."""
     src = film(os.path.join(root, "follow"), range(FRAMES))
@@ -316,8 +481,9 @@ def open_blend(root):
 def main():
     root = tempfile.mkdtemp(prefix="deflicker_test_")
     try:
-        for check in (picture_quality, existing_results, refusals, numbering, alpha_and_black, moving_object, follow,
-                      damaged_frame, scene_cameras, open_blend):
+        for check in (picture_quality, existing_results, refusals, numbering, alpha_and_black, moving_object,
+                      moving_with_vectors, specks, lost_trail, camera_cut, passes_folder, own_light, follow,
+                      damaged_frame, scene_cameras, open_blend, vector_convention):
             check(root)
             print("PASS %s" % check.__name__, flush=True)
         print("all tests passed")
