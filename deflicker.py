@@ -56,6 +56,9 @@ READERS, WRITERS = 3, 2       # threads for reading ahead and writing
 PATIENCE = 60         # with --follow: seconds an unreadable file must stay unchanged before it is given up
 AGAIN = 5             # with --redo: seconds before a frame that did not load is tried once more
 AGREE = .25           # pixels a vector may differ from what depth and camera say before the thing counts as moving
+# how much of the filtered picture a thing moving on its own gets, at its depth edges and inside; the rest is the frame
+# itself: following it is never exact
+OWN_TRUST = .15, .5
 OWN_LIGHT = .10, .25  # Emission pass: keep the frame's pixel wholly / not at all when the rest of it is below / above this
 
 # the colour at `at` (pixels) and in alpha whether that is inside the picture
@@ -161,7 +164,8 @@ void main() {
         if (scene(0, r).a <= near * 1.02 && unlike > most) { most = unlike; q = r; }
       }
     vec2 v = forward(0, q);
-    if (dp <= near * 1.02 && distance(forward(0, p), v) < AGREE + 0.1 * length(v)) q = p;   // turning: its own
+    // Its own vector where all around is one surface (turning things), and where it moves alike.
+    if (far <= near * 1.05 || dp <= near * 1.02 && distance(forward(0, p), v) < AGREE + 0.1 * length(v)) q = p;
   }
   bool moving = moves(0, q, wh);
   if (!moving && q != p && moves(0, p, wh)) { q = p; moving = true; }
@@ -190,7 +194,11 @@ void main() {
           imageStore(dst, ivec3(p, REACH + direction * k), vec4(scene(0, p).rgb, 0));
       return;
     }
-    if (own) imageStore(dst, ivec3(p, REACH + direction * j), colour_of(j, next + vec2(p - q), wh));
+    if (own) {
+      imageStore(dst, ivec3(p, REACH + direction * j), colour_of(j, next + vec2(p - q), wh));
+      // alpha of the middle frame, 1 everywhere else: how far the filtered picture is to be trusted here
+      imageStore(dst, ivec3(p, REACH), vec4(scene(0, p).rgb, far > near * 1.05 ? TRUST_EDGE : TRUST_INSIDE));
+    }
     at = next;
     d = scene(j, found).a;
     if (j < count) {
@@ -211,6 +219,7 @@ def per_frame(head, call):
 
 def follow_source():
     return ("#define REACH %d\n#define NEAR %d\n#define FAR %r\n#define AGREE %r\n" % (REACH, NEAR, FAR_DEPTH, AGREE)
+            + "#define TRUST_EDGE %r\n#define TRUST_INSIDE %r\n" % OWN_TRUST
             + CUBIC + per_frame("vec4 scene(int j, ivec2 q)", "texelFetch(cur%d, q, 0)")
             + per_frame("vec4 motion(int j, ivec2 q)", "texelFetch(mv%d, q, 0)")
             + per_frame("vec4 colour_of(int j, vec2 at, vec2 wh)", "cubic(cur%d, at, wh)") + FOLLOW)
@@ -261,6 +270,17 @@ vec3 median(inout vec3 a[N], int n) {          // per channel; unused places hol
 }
 float top(vec3 v) { return max(v.r, max(v.g, v.b)); }
 float bi(float r) { float u = max(0.0, 1.0 - r * r); return u * u; }      // biweight
+void around(ivec2 p, ivec2 size, out vec3 lo, out vec3 hi) {   // of the pixels next to p in the middle frame
+  lo = vec3(BIG);
+  hi = vec3(-BIG);
+  for (int j = -1; j <= 1; j++)
+    for (int i = -1; i <= 1; i++) {
+      if (i == 0 && j == 0) continue;
+      vec3 v = texelFetch(colour, ivec3(clamp(p + ivec2(i, j), ivec2(0), size - 1), REACH), 0).rgb;
+      lo = min(lo, v);
+      hi = max(hi, v);
+    }
+}
 
 void main() {
   ivec2 size = imageSize(dst), p = ivec2(gl_GlobalInvocationID.xy) + ivec2(0, row);
@@ -355,15 +375,27 @@ void main() {
     if (k != REACH) others += g[k];
   float alone = max(clamp(2.0 - count, 0.0, 1.0), clamp(1.5 - others, 0.0, 1.0));
   if (alone > 0.0) {
-    vec3 lo = vec3(BIG), hi = vec3(-BIG), own = texelFetch(colour, ivec3(p, REACH), 0).rgb;
-    for (int j = -1; j <= 1; j++)
-      for (int i = -1; i <= 1; i++) {
-        if (i == 0 && j == 0) continue;
-        vec3 v = texelFetch(colour, ivec3(clamp(p + ivec2(i, j), ivec2(0), size - 1), REACH), 0).rgb;
-        lo = min(lo, v);
-        hi = max(hi, v);
-      }
+    vec3 lo, hi, own = texelFetch(colour, ivec3(p, REACH), 0).rgb;
+    around(p, size, lo, hi);
     result = mix(result, clamp(own, lo, hi), alone);
+  }
+  float trust = texelFetch(colour, ivec3(p, REACH), 0).a;        // below 1 only where FOLLOW followed something
+  if (trust < 1.0) {
+    // the frame itself, as far as the frames before and after have something like it about here: not a dot of its own
+    vec3 lo = vec3(BIG), hi = vec3(-BIG), own = texelFetch(colour, ivec3(p, REACH), 0).rgb;
+    for (int k = REACH - 1; k <= REACH + 1; k += 2) {
+      if ((present & (1 << k)) == 0) continue;
+      for (int j = -1; j <= 1; j++)
+        for (int i = -1; i <= 1; i++) {
+          vec4 v = texelFetch(colour, ivec3(clamp(p + ivec2(i, j), ivec2(0), size - 1), k), 0);
+          if (v.a == 0.0) continue;                              // hidden there
+          lo = min(lo, v.rgb);
+          hi = max(hi, v.rgb);
+        }
+    }
+    if (lo.r > hi.r) around(p, size, lo, hi);                    // neither sees it
+    float out_of = top(abs(own - clamp(own, lo, hi))) / fine_s;
+    result = mix(own, result, max(max(trust, wrong), min(out_of, 1.0)));
   }
   result = max(result, vec3(0));
   // squeezed light near 1 has too few steps in half float: very bright light is taken from the frame itself

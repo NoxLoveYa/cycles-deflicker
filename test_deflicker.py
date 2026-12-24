@@ -320,6 +320,17 @@ def specks(root):
     assert got[38:40, 72:74].min() > .4, "the moving speck is gone: %.2f" % got[38:40, 72:74].min()
     assert got[70:72, 30:32].max() < .25, "the dot is still there"
 
+    frames = []
+    for n in range(9):                                       # the same on a moving thing, which keeps much of itself
+        a, want, d, v, _ = mover(n, noise, speed=(9, 0))
+        if n == 4:
+            a[44:46, 80:82] = 2.0
+            clean_there = want[44:46, 80:82]
+        frames.append(dict(picture=a, depth=d, move=v))
+    got = filtered(root, "specks_on", frames)
+    off = np.abs(got[44:46, 80:82] - clean_there).max()
+    assert off < .08, "the dot on the moving thing is still there: %.2f" % off
+
 
 def lost_trail(root):
     """Something passes in front: the frames where a moving thing is hidden leave no trace of what hides it."""
