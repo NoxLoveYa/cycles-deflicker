@@ -10,7 +10,7 @@ Python script, runs in headless Blender on the graphics card, and needs nothing 
 
 - Blender 5.2 or newer. Tested on 5.3, Windows, RTX 5080 (Vulkan); nothing else has been tried.
 - A graphics card with compute shaders. The working textures take about 1.3 GB at 2560×1440 and 2.8 GB at 3840×2160
-  (worked out from their sizes; 4K has not been run).
+  (worked out from their sizes; 4K has not been run). The Vector pass adds about 0.3 GB at 2560×1440.
 - Frames as **Multi-Layer EXR** (*Output > Media Type*) with the Combined and Depth passes (*View Layer > Passes >
   Data > Depth*, Z in older versions, set before rendering), named with the frame number at the end: `0001.exr`,
   `shot_1001.exr`.
@@ -18,6 +18,7 @@ Python script, runs in headless Blender on the graphics card, and needs nothing 
 - **Animated seed on** (the clock button beside *Render > Sampling > Seed*), so that the grain differs between frames.
 - Motion blur: not tested. The depth pass is not blurred, and the camera is read at the frame's own time, which is
   right for Blender's default shutter position (centred on the frame).
+- Optional, for things that move on their own: the Vector and Emission passes, see below.
 
 ## Run it
 
@@ -49,6 +50,7 @@ renders. Frames that are already in the output folder are left alone.
 | Option | What it does |
 |---|---|
 | `--first N`, `--last N` | write only these frames (the frames around them are still used) |
+| `--passes FOLDER` | take the Vector and Emission passes from the files of the same names in `FOLDER` |
 | `--overwrite` | make results that are already there again |
 | `--follow END` | run beside a render: wait for frames, up to frame `END` |
 | `--redo` | for automatic render queues, with camera files only: **deletes** the `.json` of a damaged or black frame |
@@ -63,17 +65,39 @@ give `--first` if the frames arrive out of order.
 **Without the .blend** (render queues, other machines), put a camera file beside every frame, `NNNN.json` for `NNNN.exr`:
 `{"place": 4×4 camera-to-world matrix without scale, "lens": 4×4 projection matrix}`, both as lists of rows.
 
+## Things that move on their own
+
+From Combined and Depth alone the filter only knows the camera's movement. Two more passes help, each on its own; set
+them before rendering:
+
+- **Vector** (*View Layer > Passes > Data > Vector*, with motion blur off): what moves on its own is followed from frame
+  to frame, up to where it is hidden or leaves the picture.
+- **Emission** (*Passes > Light > Emission*): pixels that only show their own light (screens, lamps) stay as rendered.
+
+Without them the result is as before. If the frames are already rendered, take the passes from a second, cheap render:
+
+1. Same .blend and view layer: turn the two passes on, motion blur off, denoising off, 4 samples.
+2. Render the animation into another folder, `passes`, with the same file names.
+3. `blender -b film.blend --python deflicker.py -- render smooth --passes passes`
+
+One sample also works, but does less well on thin things.
+
 ## What it does badly
 
-- **It only knows the camera's movement.** Things that move on their own are at risk. On synthetic tests:
+- **Without the Vector pass, things that move on their own are at risk.** On synthetic tests:
   - a bright speck about 2 pixels wide, moving or there for one frame only, is removed: **sparks, rain, snow and fine
     particles can disappear**;
   - a thing about 6 pixels wide that moves further than its own size each frame is partly removed;
   - things of 16 to 40 pixels stay, but their edges change (by 20 to 40 % of their contrast in places), and moving
     texture is softened, in places heavily.
 
-  Compare the results with your renders wherever something moves. Reflections and things seen through glass do not move
-  the way their surface does, so expect less from it there.
+- **With the Vector pass** a moving thing keeps about half of its own grain, and most of it along its edges, because
+  following it is never exact. Its edges can still be a little further off than in the render itself. A dot one pixel
+  or two wide, in one frame only, is still removed.
+- The Vector pass describes surfaces only. Reflections, things seen through glass, and shadows or light moving over
+  still things are not followed.
+- What the Emission pass keeps as rendered also keeps any grain it has, an out-of-focus lamp for one.
+- Compare the results with your renders wherever something moves.
 - It is not a denoiser for bad frames: it works with what the neighbouring frames agree on.
 - It is not for finished video: it needs the depth pass and the cameras.
 - Quick changes of light may soften a little.
@@ -85,7 +109,8 @@ give `--first` if the frames arrive out of order.
 
 ## How it works
 
-1. Each frame is looked at with up to four frames on each side, moved to its camera by their depth and camera.
+1. Each frame is looked at with up to four frames on each side, moved to its camera by their depth and camera; where
+   something moves on its own, by the Vector pass, step by step.
 2. A frame that shows something else around a point counts little or not at all there.
 3. The soft part of the picture follows a smooth curve over time, so changing light neither lags nor flattens.
 4. The fine part (edges, texture, grain) is a mean of the frames that agree, so a dot in one frame does not count.
@@ -100,6 +125,20 @@ On one scene only:
 - 0.16 s a frame at 2560×1440 on an RTX 5080, while other programs were using the card. That was with camera files;
   with a .blend, Blender also evaluates the scene for every frame.
 - No measurable lag. In fast light the change between frames is 8 % below that of a cleaner reference render.
+
+Things that move on their own, on a test scene rendered with 6 samples and denoised: mean error against a 512-sample
+render, in levels of 255.
+
+| Part of the picture | render | filtered without the two passes | with them |
+|---|---|---|---|
+| faces of a sliding, turning cube | 1.4 | 5.6 | 1.4 |
+| its edges | 2.5 | 7.6 | 2.8 |
+| thin swinging rod | 4.8 | 26.6 | 4.7 |
+| falling particles | 9.2 | 26.0 | 8.7 |
+| scrolling screen | 0.7 | 8.0 | 0.7 |
+| still parts | 1.0 | 0.9 | 0.9 |
+
+At 2560×1440 the two passes made no difference to the time that could be told apart from other load on the machine.
 
 ## Tests
 
